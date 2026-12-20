@@ -6,6 +6,7 @@
 **v1.0.5 起 2D 矢量元素按原版源码精确复刻**：圆形雷达、弯月、大准星（XCROSS/XCROS1）、
 坦克生命图标（TANKS）全部取自 `BZMTNS.MAC` 的原始折线数据；3D 模型保留原版拓扑轮廓
 （美术细节受 BlueOS 点数红线约束做了精简，见 [RENDERING.md](RENDERING.md) §10）。
+**v1.0.6 修复移动卡死**：调大分段阈值 PCAP 24→72，画面不变但每帧 stroke 次数减半（见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
 
 ## 玩法
 
@@ -36,7 +37,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.0.5`（`versionCode` 7）。
+> 避免游戏中误触退出。当前版本 `1.0.6`（`versionCode` 8，修复移动卡死）。
 
 ## 源码映射（porting notes）
 
@@ -62,14 +63,16 @@
 
 > 完整踩坑记录、红线标定与验证方法见 **[RENDERING.md](RENDERING.md)**（改渲染前必读）。
 > 想把这些经验用到**别的项目**，看 **[BLUEOS_CANVAS_RENDERING_GUIDE.md](BLUEOS_CANVAS_RENDERING_GUIDE.md)**
-> ——抽象成通用 BlueOS Canvas 实时渲染指南。
+> ——抽象成通用 BlueOS Canvas 实时渲染指南；**[GAME_DEV_PLAYBOOK.md](GAME_DEV_PLAYBOOK.md)**
+> ——从零做同类游戏的流程 / 验证 / 效率手册；**[OPTIMIZATION.md](OPTIMIZATION.md)**——不改变画面的优化评估。
 
 - **画布与分辨率**：canvas CSS 320×320，`transform: scale(1.45625)` 显示到 466（`transform-origin: 0px 0px`）；
   `onReady` 里 `ctx.scale(2,2)` 把 160 逻辑坐标空间映射到 320 buffer。视觉尺寸不变，线框比早期 160 buffer 细腻一倍。
   游戏逻辑坐标始终是 160 空间，无需改动。
 - **分段 stroke（防卡死关键）**：不能把整帧线框塞进一条 path 一次 stroke（实测峰值 153 点，踩 BlueOS 的
-  ~192 点冻死线）。薄代理 `makeCtx` 在 path 点数累积到 24 时自动 `stroke()+beginPath()` 重开一条，
-  单次 stroke 峰值降到 33 点、每帧 ≤6 次 stroke（60 次/秒，低于 85 次/秒红线）。
+  ~192 点冻死线）。薄代理 `makeCtx` 在 path 点数累积到 `PCAP` 时自动 `stroke()+beginPath()` 重开一条。
+  当前 `PCAP=72`：单次 stroke 峰值 77 点（<100 安全线）、每帧 ≤3 次 stroke（30 次/秒，远低于 85 红线）。
+  ⚠️ `PCAP` 不是越小越好——v1.0.5 曾用 24 导致一帧切 8 段、移动时卡死，v1.0.6 提到 72 修复（见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
 - **颜色 / 绘制原语**：只用不透明 `#63ff9e`，无 `fill` / 渐变 / 半透明（规避 BlueOS 上渐变卡死、`rgba` 冻结）。
   `strokeStyle/lineWidth` 每帧在 `beginPath()` 前重设（style 不跨帧保持）。
 - **预分配 / 每帧零分配**：
@@ -77,7 +80,7 @@
   - 投影暂存 `V_D / V_L / V_Z`、碎片池 `DEB`、岩粒 `ROCKS`、双炮弹、爆炸状态均为模块级固定对象；
   - `step()` / `render()` 内不创建对象、数组、闭包或拼接字符串，只做数值写回。
 - **帧率**：固定步长 100ms（10fps，`setInterval`）；标题 / 结束画面 5fps 重绘。
-  提帧前提是一次 stroke 点数已降到 33、每帧 ≤6 次 stroke（60 次/秒 < 85 红线）。
+  提帧前提是单次 stroke 点数已降到 100 以内、每帧 stroke 次数有余量（当前 3 次/帧=30 次/秒 < 85 红线）。
   `onHide` / `onDestroy` 清理定时器与传感器订阅，`onShow` 恢复。
 
 ## 应用图标

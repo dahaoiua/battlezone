@@ -408,7 +408,10 @@
   var CTX = null;        // 代理对象（同时是 context 就绪标志）
   var REAL = null;       // 真正的 canvas context，只在 onReady 建一次
   var PN = 0;            // 当前 path 已累积点数
-  var PCAP = 24;         // 在 moveTo(抬笔)处检查；最长单条 trail ~19 点，24+19=43 ≤44 安全线
+  var PCAP = 72;         // 在 moveTo(抬笔)处检查。真机二次实测：单次 stroke ≤100 点已验证安全
+                       // （早期"96点必死"实为 192 点合并的误判）。最长单条 trail ~19 点，
+                       // 72+19=91 < 100 安全线。点数不变，stroke 次数从 8 降到 ~3/帧，
+                       // 10fps×3=30 次/秒远低于 85 红线，消除移动时帧周期不够的卡死。
   var STROKES = 0;       // 本帧 stroke 次数（诊断用）
   var TIMER = 0;
   var RUNNING = false;
