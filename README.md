@@ -19,6 +19,9 @@
 连续 90 个快帧后自动恢复 15fps（见 OPTIMIZATION.md §7）。
 **v1.1.1 修复「有坦克非常卡」**：真机日志证明 v1.0.8 起加的自适应降载在坦克战（击杀爆炸帧 took=75ms）触发后，
 恢复阈值低于正常基线 → 永久锁在 10fps。已整段删除降载逻辑；坦克帧真机 r≈46~48ms、fps 14~15（见 OPTIMIZATION.md §8）。
+**v1.2.0 回退到 v1.0.4 的渲染基线（唯一被用户确认「不卡」的版本）**：v1.1.1 真机测试仍然「画面一有坦克就卡」并卡死（真机日志 00:29:29 在 f75 后彻底中断，无 JS 异常）。
+已将 `src/pages/Game/index.ux` 完整恢复为 commit `463c150`（v1.0.4）的代码：旧版 V 楔雷达、4 tick 准星（进射程菱形）、^ 形生命、无月亮、CTM scale(2,2) + lineWidth=1、PCAP=24、10fps，无 DOM HUD / 无降载逻辑。
+仅加版本标记：manifest `1.2.0/15`，日志 `BZ boot v1.2.0 render=104`、`BZ start v1.2.0`。见 OPTIMIZATION.md §9。
 
 ## 玩法
 
@@ -49,7 +52,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.1.1`（`versionCode` 14，15fps + DOM HUD 层，已删除误降载）。
+> 避免游戏中误触退出。当前版本 `1.2.0`（`versionCode` 15，渲染=已确认不卡的 v1.0.4 原版）。
 
 ## 源码映射（porting notes）
 

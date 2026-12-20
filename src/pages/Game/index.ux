@@ -37,8 +37,7 @@
   const NEAR = 700, FAR = 45000;     // near / far clip (world units)
   const HALF = 32768, SPAN = 65536;  // field half-size / full wrap
   const PI = Math.PI, TWO_PI = Math.PI * 2;
-  const TICK_MS = 67;                // v1.1.0: 15 fps（100→67ms）。准星/生命图标已移出 canvas 到 DOM，
-                                     // 每帧 canvas 总点数 ~87→~55，15fps 的每秒负载不高于原来 10fps。
+  const TICK_MS = 100;               // 10 fps (分段 stroke 后每帧 ≤5 次，50 次/秒 < 85 红线)
   const DT = TICK_MS / 1000;
   const COL = '#63ff9e';             // phosphor green, opaque only
   const DEBUG_LOG = true;            // TEMP: device diagnostics (set false for release)
@@ -54,7 +53,6 @@
   const FIRE_CD = 0.10;
   const RADAR_RANGE = 24000;
   const VOLCANO_BEAR = 2.356;        // 135 deg on the horizon (original 0x60/256 turn)
-  const MOON_BEAR = 0.0;             // crescent moon world bearing (original MTN0 embedded moon)
   const OBST_MAX_D = 22000;          // far obstacles beyond this are skipped
 
   // 输入映射
@@ -328,49 +326,11 @@
   const L_HI = makeLabel('HI', 68, 118, 1.2, 4.6, false);
   const L_GAMEOVER = makeLabel('GAME OVER', 80, 58, 2.0, 8.0, true);
   const L_RETRY = makeLabel('TAP RETRY', 80, 106, 1.25, 5.0, true);
-  // v1.0.8: 删掉 LEFT / RIGHT / REAR / IN RANGE 四个逐帧闪烁的矢量字标签。
-  // 它们不是原版 HUD，是后来自加的辅助提示，却平均吃掉 ~12 点/帧（峰值 >30）。
-  // 方向提示改用 3 点折线箭头（drawDirHint），"进入射程"已经由大准星 XCROS1 形态表达。
-  // v1.1.0: BLOCKED 矢量字（一次 ~40 点）也删掉，改 drawBlockedMark() 的 4 点 ×。
-
-  // ------------------------------------------------------------------ original 2D vectors
-  //  Exact polylines from BZMTNS.MAC (Atari Battlezone 1980), pre-allocated at init.
-  //  Source space: X right, Y up, CNTR=(0,0). drawVPolys maps them onto the 160px canvas.
-  //  MOON: crescent embedded in MTN0 (outer arc + inner craters).
-  //  v1.0.8: 原版 21 点折线以 0.15 倍缩到屏幕上只有 ~9 逻辑像素宽，逐点绘制毫无意义
-  //  却每帧吃掉 21 个 path 点（占游戏帧 1/6）。按 RDP 抽稀到 10 点（ε=7 源单位 ≈ 2.1 buffer
-  //  像素），仍保留月牙的两个尖角与外弧轮廓——那个尺寸下与 21 点版肉眼无差别。
-  const V_MOON = [
-    [496,160,493,124,481,112,457,112,481,100,505,112,507,148,483,163,458,151,457,112]
-  ];
-  //  XCROSS / XCROS1: the big sight frame (XCROS1 = "in firing range" variant).
-  const V_CROSS = [
-    [0,-175,0,-75], [-75,-50,-75,-75,75,-75,75,-50],
-    [75,50,75,75,-75,75,-75,50], [0,75,0,175]
-  ];
-  const V_CROSS1 = [
-    [0,-175,0,-75,0,-35], [-35,-35,-75,-75,75,-75,35,-35],
-    [35,35,75,75,-75,75,-35,35], [0,35,0,75,0,175]
-  ];
-  //  RDRING: radar bearing ticks (source rebased so ring centre = (0,0)).
-  const V_RDRING = [
-    [68,0,60,0], [0,-60,0,-68], [-60,0,-68,0],
-    [0,0,-36,52], [0,60,0,68], [36,52,0,0]
-  ];
-  //  TANKS: the little side-view tank used for remaining lives.
-  //  v1.0.8: 去掉 4 点炮塔舱盖细节线。3~5 条命时这是 12~20 点/帧的纯装饰开销；
-  //  在 0.15 倍缩放下那是一条 <1 逻辑像素高、几乎不可辨的小横线。
-  const V_TANK = [
-    [0,0,-6,6,3,9,6,15,42,6,36,0,0,0]
-  ];
-  //  Draw a baked polyline set with source->canvas transform (no allocation).
-  function drawVPolys(polys, ox, oy, sx, sy) {
-    for (var i = 0; i < polys.length; i++) {
-      var p = polys[i];
-      CTX.moveTo(ox + p[0] * sx, oy + p[1] * sy);
-      for (var k = 2; k < p.length; k += 2) CTX.lineTo(ox + p[k] * sx, oy + p[k + 1] * sy);
-    }
-  }
+  const L_LEFT = makeLabel('LEFT', 80, 107, 1.5, 6.0, true);
+  const L_RIGHT = makeLabel('RIGHT', 80, 107, 1.5, 6.0, true);
+  const L_REAR = makeLabel('REAR', 80, 107, 1.5, 6.0, true);
+  const L_RANGE = makeLabel('IN RANGE', 80, 121, 1.2, 4.8, true);
+  const L_BLOCKED = makeLabel('BLOCKED', 80, 107, 1.4, 5.6, true);
 
   // ------------------------------------------------------------------ game state
   const G = {
@@ -412,14 +372,8 @@
   var CTX = null;        // 代理对象（同时是 context 就绪标志）
   var REAL = null;       // 真正的 canvas context，只在 onReady 建一次
   var PN = 0;            // 当前 path 已累积点数
-  // 在 moveTo(抬笔)处检查。v1.0.8 把整个负载压回真机验证过"流畅"的 v1.0.4 包线：
-  //   每帧总点数 ~90（原来 126~130）、单条 stroke ≤36 点、平均 ~4 次 stroke/帧 @10fps。
-  // v1.0.5 加完复刻元素后总点数 +35/帧 → 卡死；v1.0.6 只把 PCAP 调到 72（stroke 变少、
-  // 单条 path 变长到 84 点）并没有减少负载；v1.0.7 也仍停在 126 点/帧，所以还是卡+死机。
-  // 结论：控制每帧总点数（原生绘制量），PCAP=24 与总点数 ≤ v1.0.4 一起回到已知稳定区。
-  var PCAP = 24;         // 最长单条 trail 19 点 → 单条最多 24+19=43 点
+  var PCAP = 24;         // 在 moveTo(抬笔)处检查；最长单条 trail ~19 点，24+19=43 ≤44 安全线
   var STROKES = 0;       // 本帧 stroke 次数（诊断用）
-  var PTSF = 0;          // 本帧 moveTo+lineTo 总点数（诊断用：真机原生绘制负载的主指标）
   var TIMER = 0;
   var RUNNING = false;
   var CA = 1, SA = 0, VY = 0;     // camera cos/sin, vertical view offset (bounce shake)
@@ -487,19 +441,6 @@
     try { sensor.unsubscribeGyroscope(); } catch (err) {}
   }
 
-  // 屏幕常亮：必须在 onReady 和 onShow 都调用。
-  // 真机系统会在页面不可见/锁屏/切后台后撤掉常亮，回到前台若不重设，
-  // 屏幕会按系统超时熄灭——表现为"玩着玩着屏幕直接关了"，极易误判成死机。
-  function keepAwake() {
-    try {
-      brightness.setKeepScreenOn({
-        keepScreenOn: true,
-        success: function () { dlog('BZ keepOn OK'); },
-        fail: function (data, code) { dlog('BZ keepOn fail=' + code); }
-      });
-    } catch (err) { dlog('BZ keepOn err ' + err); }
-  }
-
   // 分段 stroke：一条 path 点数到阈值就收尾、开新 path。
   // 只在 moveTo（抬笔到新起点）时调用，所以不会把一条连续折线切断。
   function segCheck() {
@@ -512,21 +453,13 @@
   }
 
   // 薄代理：把真 context 包起来，自动做分段。所有绘制原语都走它。
-  //  ⚠️ 真机卡死根因修复（v1.0.7）：BlueOS canvas 的 scale() 是累积、不可重置的，
-  //  且系统可能在页面 layout / 切后台返回时重建 context，导致 onReady 里那一次
-  //  real.scale(2,2) 丢失。一旦丢失，clearRect(0,0,160,160) 只清 buffer 左上 1/4，
-  //  新内容挤在左上、右下残留旧帧线条 → 画面压扁/发散 → 几秒后原生层崩溃。
-  //  修法：不再依赖 CTM scale，把 2× 放大做进代理层（GAME_SCALE），
-  //  clearRect 永远清整个 buffer。绘制坐标与逻辑坐标解耦，CTM 状态无关。
-  var GAME_SCALE = 2;   // 160 逻辑坐标 -> 320 buffer
   function makeCtx(r) {
     return {
-      moveTo: function (x, y) { segCheck(); r.moveTo(x * GAME_SCALE, y * GAME_SCALE); PN++; PTSF++; },
-      lineTo: function (x, y) { r.lineTo(x * GAME_SCALE, y * GAME_SCALE); PN++; PTSF++; },
+      moveTo: function (x, y) { segCheck(); r.moveTo(x, y); PN++; },
+      lineTo: function (x, y) { r.lineTo(x, y); PN++; },
       beginPath: function () { r.beginPath(); PN = 0; },
       stroke: function () { if (PN > 0) { r.stroke(); STROKES++; PN = 0; } },
-      // 永远清整个 buffer（320×320），不依赖 CTM scale 是否还在
-      clearRect: function () { r.clearRect(0, 0, CW * GAME_SCALE, CH * GAME_SCALE); },
+      clearRect: function () { r.clearRect.apply(r, arguments); },
       set strokeStyle(v) { r.strokeStyle = v; },
       set lineWidth(v) { r.lineWidth = v; },
       set lineCap(v) { r.lineCap = v; }
@@ -611,13 +544,13 @@
     // horizon line
     ln(12, hy, CW - 12, hy);
 
-    // scrolling mountain ridge: 11 sample columns (v1.1.0: was 13) -> 11 canvas points/frame
+    // scrolling mountain ridge: 13 sample columns -> 13 canvas ops
     var a = G.pang % TWO_PI;
     if (a < 0) a += TWO_PI;
     var camMx = a * MTN_RAD;
-    var cols = 11, i, sx, m, u, i0, f, i1, h, y;
+    var cols = 13, i, sx, m, u, i0, f, i1, h, y;
     for (i = 0; i < cols; i++) {
-      sx = 8 + i * 14.4;
+      sx = 8 + i * 12;
       m = camMx + (sx - CX) / MTN_K;
       u = (m / MTN_CYC) * RIDGE_N;
       u = u - Math.floor(u / RIDGE_N) * RIDGE_N;
@@ -628,14 +561,6 @@
       h = RIDGE[i0] + (RIDGE[i1] - RIDGE[i0]) * f;
       y = hy - h * MTN_K;
       if (i === 0) CTX.moveTo(sx, y); else CTX.lineTo(sx, y);
-    }
-
-    // crescent moon (original MTN0 embedded vector), fixed sky bearing, scrolls with view.
-    var mrel = normAng(MOON_BEAR - G.pang);
-    if (mrel > -0.85 && mrel < 0.85) {
-      var mx = CX + mrel * MTN_RAD * MTN_K + 16;   // moon source x~481 offset -> park right of centre
-      var my = hy - 34;                             // above the ridge
-      drawVPolys(V_MOON, mx - 481 * 0.15, my + 131 * 0.15, 0.15, -0.15);
     }
 
     // volcano landmark on the horizon + smoke rocks
@@ -714,19 +639,13 @@
     }
   }
 
-  // 3 位数字绘制。compact=1 时不画前导零（开局 0 分只画 1 个字形 = 5 点，原来画 3 个 = 15 点），
-  // center=1 时在 3 位字段内居中（GAME OVER 用），否则靠右对齐（HUD 分数、十位个位位置固定不跳）。
-  function drawDigits(v, x, y, unit, adv, compact, center) {
+  function drawDigits3(v, x, y, unit, adv) {
     if (v > 999) v = 999;
     if (v < 0) v = 0;
     var d0 = (v / 100) | 0, d1 = ((v / 10) | 0) % 10, d2 = v % 10;
-    var start = 0;
-    if (compact) start = d0 !== 0 ? 0 : (d1 !== 0 ? 1 : 2);
-    var n = 3 - start;
-    var x0 = x + (n < 3 ? (center ? (3 - n) * adv * 0.5 : (3 - n) * adv) : 0);
-    for (var i = start; i < 3; i++) {
+    for (var i = 0; i < 3; i++) {
       var g = GLY[48 + (i === 0 ? d0 : i === 1 ? d1 : d2)];
-      var ox = x0 + (i - start) * adv;
+      var ox = x + i * adv;
       for (var p = 0; p < g.length; p++) {
         var pl = g[p];
         CTX.moveTo(ox + pl[0] * unit, y + pl[1] * unit);
@@ -734,61 +653,54 @@
       }
     }
   }
-  function drawDigits3(v, x, y, unit, adv) { drawDigits(v, x, y, unit, adv, false, false); }
 
   function drawRadar() {
-    // Original Battlezone radar: circular scope at top-centre with bearing ticks
-    // (RDRING) + rotating sweep + range blip. Ring radius ~13px on 160 canvas.
-    var rx = CX, ry = 20, R = 13;
-    var i, a;
-    // circular bezel: 8-segment closed polyline (9 点)。雷达半径只有 13 逻辑像素（~38 屏显像素），
-    // 12 段的圆环拆成 13 点纯属浪费；8 段在 2.9px 线宽下观感同样是圆的（每帧省 4 点）。
-    for (i = 0; i <= 8; i++) {
-      a = i * PI / 4;
-      var px = rx + Math.cos(a) * R, py = ry - Math.sin(a) * R;
-      if (i === 0) CTX.moveTo(px, py); else CTX.lineTo(px, py);
-    }
-    // v1.0.8: 去掉雷达圆心的小十字（4 点/帧）。雷达上已经有扫线和 blip，圆环+扫线足够读；
-    // 这 4 点是把每帧总点数压到 v1.0.4 稳定包线以内所需的最后一点余量。
-    // sweep line
+    var rx = 80, ry = 31;
+    ln(rx - 26, ry, rx + 26, ry);                                  // baseline
+    CTX.moveTo(rx - 15, ry - 17);                                  // V wedge
+    CTX.lineTo(rx, ry - 22);
+    CTX.lineTo(rx + 15, ry - 17);
+    ln(rx, ry - 22, rx, ry - 26);
     var s = G.sweep;
-    ln(rx, ry, rx + Math.sin(s) * R, ry - Math.cos(s) * R);
-    // enemy blip, positioned by bearing + distance inside the scope
+    ln(rx, ry, rx + Math.sin(s) * 20, ry - Math.cos(s) * 20);      // sweep
     if (G.blip > 0 && G.rob.on) {
       var rr = G.dist / RADAR_RANGE;
       if (rr > 1) rr = 1;
-      var bx = rx + Math.sin(G.relBearing) * rr * (R - 2);
-      var by = ry - Math.cos(G.relBearing) * rr * (R - 2);
-      ln(bx - 1.5, by, bx + 1.5, by);
-      ln(bx, by - 1.5, bx, by + 1.5);
+      var bx = rx + Math.sin(G.relBearing) * rr * 21;
+      var by = ry - Math.cos(G.relBearing) * rr * 21;
+      ln(bx - 2, by, bx + 2, by);
+      ln(bx, by - 2, bx, by + 2);
     }
   }
 
-  // v1.1.0: 生命图标（V_TANK）与准星（V_CROSS / V_CROSS1）不再由 canvas 每帧绘制，
-  // 改由 DOM 层两张 <image> 显示（scripts/make_hud_assets.py 用同一套折线生成
-  // src/assets/images/hud_life.png、hud_cross.png、hud_cross1.png）。这样保留了
-  // 原版像素形状，却把每帧 canvas 点数从 ~87 降到 ~55，才够 15fps 的预算。
-  // 状态变化时才更新数据绑定（syncDomHud），不是每帧改 DOM。
-
-  // 受阻提示：4 点折线 "×"（代替原来 ~40 点的 BLOCKED 矢量字标签）。
-  function drawBlockedMark() {
-    var y = 112;
-    ln(CX - 6, y - 6, CX + 6, y + 6);
-    ln(CX + 6, y - 6, CX - 6, y + 6);
+  function drawLives() {
+    var n = G.lives, i, bx;
+    for (i = 0; i < n; i++) {
+      bx = 80 + (i - (n - 1) * 0.5) * 10;
+      CTX.moveTo(bx - 3, 143.5);
+      CTX.lineTo(bx, 140.5);
+      CTX.lineTo(bx + 3, 143.5);
+    }
   }
 
-  // 方向提示：屏幕两侧的折线箭头（目标在左/右），身后时底部一个小菱形。
-  // 每帧只画一次、3~5 个点，替代原来 15~22 点的文字标签。
-  function drawDirHint() {
-    var rb = G.relBearing;
-    if (rb > -0.62 && rb < 0.62) return;
-    var y = 112;
-    if (rb > 2.35 || rb < -2.35) {
-      CTX.moveTo(CX, y - 5); CTX.lineTo(CX + 6, y); CTX.lineTo(CX, y + 5); CTX.lineTo(CX - 6, y); CTX.lineTo(CX, y - 5);
-    } else if (rb > 0) {
-      CTX.moveTo(133, y - 7); CTX.lineTo(141, y); CTX.lineTo(133, y + 7);
+  function drawCrosshair() {
+    var fire = false;
+    if (G.rob.on) {
+      var dx = wrapD(G.rob.x - G.px), dy = wrapD(G.rob.y - G.py);
+      var err = normAng(Math.atan2(dy, dx) - G.pang);
+      if (err > -0.17 && err < 0.17) fire = true;
+    }
+    if (fire) {
+      CTX.moveTo(CX, CY - 9);
+      CTX.lineTo(CX + 9, CY);
+      CTX.lineTo(CX, CY + 9);
+      CTX.lineTo(CX - 9, CY);
+      CTX.lineTo(CX, CY - 9);
     } else {
-      CTX.moveTo(27, y - 7); CTX.lineTo(19, y); CTX.lineTo(27, y + 7);
+      ln(CX - 19, CY, CX - 12, CY);
+      ln(CX + 12, CY, CX + 19, CY);
+      ln(CX, CY - 19, CX, CY - 12);
+      ln(CX, CY + 12, CX, CY + 19);
     }
   }
 
@@ -803,18 +715,24 @@
     }
     if (G.mode === 3) {
       drawLabel(L_GAMEOVER);
-      drawDigits(G.score, 67, 80, 2.2, 8.8, true, true);
+      drawDigits3(G.score, 67, 80, 2.2, 8.8);
       if (flash) drawLabel(L_RETRY);
       return;
     }
     drawRadar();
-    drawDigits(G.score, 12, 48, 1.6, 6.4, true, false);
-    // 准星 / 生命图标由 DOM 层显示（见 syncDomHud）。
+    drawDigits3(G.score, 12, 48, 1.6, 6.4);
+    drawLives();
+    drawCrosshair();
     if (G.mode === 1) {
       if (G.blockT > 0) {
-        if (flash) drawBlockedMark();
+        if (flash) drawLabel(L_BLOCKED);
       } else if (G.rob.on) {
-        if (flash) drawDirHint();
+        if (G.rangeT > 0 && flash) drawLabel(L_RANGE);
+        if (Math.abs(G.relBearing) > 0.62 && flash) {
+          if (Math.abs(G.relBearing) > 2.35) drawLabel(L_REAR);
+          else if (G.relBearing > 0) drawLabel(L_LEFT);
+          else drawLabel(L_RIGHT);
+        }
       }
     }
   }
@@ -827,8 +745,7 @@
     // style 必须在任何分段 stroke 之前设好：分段发生在 moveTo 里，比末尾 stroke 早。
     // 且实测 BlueOS 的 style 不跨帧保持，所以每帧都要重设。
     CTX.strokeStyle = COL;
-    CTX.lineWidth = GAME_SCALE;   // 之前靠 CTM scale(2,2) 把 1 逻辑px 变 2 物理px；
-                                  // 现在放大移到代理层，这里显式设 2 保持线宽一致
+    CTX.lineWidth = 1;
     CTX.beginPath();
     drawTerrain();
     if (G.mode === 0) {
@@ -857,7 +774,7 @@
   }
 
   function startGame() {
-    dlog('BZ start v1.1.1');
+    dlog('BZ start v1.2.0');
     G.mode = 1; G.t = 0;
     G.px = 0; G.py = -22000; G.pang = 0.22;
     G.lives = 3; G.score = 0; G.kills = 0; G.nextBonus = 20;
@@ -1308,72 +1225,25 @@
     updateHud(dt);
   }
 
-  // ------------------------------------------------------------------ DOM HUD (v1.1.0)
-  // 准星与生命图标只是「状态变化时才变」的静态 HUD：交给 DOM 层显示（图片素材），
-  // canvas 每帧只画 3D 场景 + 雷达 + 分数。只有状态变化时（进入/离开射界、掉命）
-  // 才写 UI.xxx 触发一次数据绑定，每帧不做 DOM 操作。
-  var UI = null;                // page 实例（onReady 里赋值）
-  var DOM_LIVES = -1;           // 当前 DOM 显示的生命图标数
-  var DOM_CROSS = '';           // 当前 DOM 准星图片路径（'' = 隐藏）
-  function makeLivesArr(n) {
-    var a = [];
-    for (var i = 0; i < n; i++) a.push(i);
-    return a;
-  }
-  function syncDomHud() {
-    if (!UI) return;
-    var play = (G.mode === 1 || G.mode === 2);
-    var n = play ? G.lives : 0;
-    if (n !== DOM_LIVES) {
-      DOM_LIVES = n;
-      UI.livesArr = makeLivesArr(n);
-    }
-    var src = '';
-    if (play) {
-      var fire = false;
-      if (G.rob.on) {
-        var dx = wrapD(G.rob.x - G.px), dy = wrapD(G.rob.y - G.py);
-        var err = normAng(Math.atan2(dy, dx) - G.pang);
-        if (err > -0.17 && err < 0.17) fire = true;
-      }
-      src = fire ? '/assets/images/hud_cross1.png' : '/assets/images/hud_cross.png';
-    }
-    if (src !== DOM_CROSS) {
-      DOM_CROSS = src;
-      dlog('BZ cross=' + (src ? (fire ? '1' : '0') : '-'));
-      if (src) { UI.crossSrc = src; UI.crossOn = true; }
-      else { UI.crossOn = false; }
-    }
-  }
-
   // ------------------------------------------------------------------ frame loop
   var SLOWFLIP = 0;
-  // ⚠️ v1.1.1：删除自适应降载（原 SLOWMODE / SLOW_FRAME_MS / FASTCNT / DEGTICK）。
-  // v1.1.0 真机日志证明它会坏事：普通游戏帧 r=24~38ms，坦克帧 r=46~48ms，fps 仍 14~15；
-  // 但一次击杀爆炸帧 took=75ms 触发 `BZ degrade fps=10`，而恢复要求连续 90 帧 r<25ms——
-  // 基线 r 本来就有 28~38ms，永远达不到 → 一旦出过坦克就永久锁在 10fps，体感「非常卡」。
-  // 现在删掉降载：始终按 15fps 跑，偶发慢帧只丢那一拍，不再永久降级。
   function frame() {
     if (!RUNNING || !CTX) return;
     if (G.mode === 0 || G.mode === 3) {
-      SLOWFLIP++;
-      if (SLOWFLIP < 3) { step(DT); return; }   // 标题/结束画面每 3 tick 画一次 ≈ 5fps（67ms×3=201ms）
-      SLOWFLIP = 0;
+      SLOWFLIP ^= 1;
+      if (SLOWFLIP) { step(DT); return; }   // static screens redraw at ~4 fps
     }
     var t0 = Date.now();
     STROKES = 0;
-    PTSF = 0;
     try {
       step(DT);
       render();
-      syncDomHud();
     } catch (err) {
       dlog('BZ ERR ' + err);
     }
-    var took = Date.now() - t0;
     FCOUNT++;
     if (DEBUG_LOG && (FCOUNT <= 5 || (FCOUNT % 25) === 0)) {
-      dlog('BZ f' + FCOUNT + ' s=' + STROKES + ' p=' + PTSF + ' r=' + took + ' t=' + Date.now());
+      dlog('BZ f' + FCOUNT + ' s=' + STROKES + ' r=' + (Date.now() - t0) + ' t=' + Date.now());
     }
   }
   function startLoop() {
@@ -1402,15 +1272,11 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot v1.1.1 scaleInProxy=' + GAME_SCALE);
+  dlog('BZ boot v1.2.0 render=104');
 
   // ============================================================================
   export default {
-    data: {
-      livesArr: [],                          // DOM 生命图标列表（syncDomHud 仅在命数变化时改）
-      crossSrc: '/assets/images/hud_cross.png',
-      crossOn: false                         // 仅在游戏中显示准星
-    },
+    data: {},
     onInit() { dlog('BZ onInit'); },
     onReady() {
       if (CTX) return;                  // canvas context must be created only once
@@ -1421,12 +1287,9 @@
       dlog('BZ ctx=' + !!real + ' w=' + canvas.width + ' h=' + canvas.height);
       if (!real) return;
       REAL = real;
-      UI = this;                        // DOM HUD 数据绑定用的 page 实例
-      // 高分辨率：canvas buffer 320×320，绘制坐标仍是 160 空间。
-      // ⚠️ 不再用 real.scale(2,2)：CTM scale 累积且不可重置，context 重建后会丢失，
-      //    导致 clearRect 只清 1/4 屏、画面压扁残留（真机卡死根因）。
-      //    放大 2× 已移入 makeCtx 代理层（GAME_SCALE），与 CTM 状态无关。
+      // 高分辨率：canvas buffer 320×320，绘制坐标仍是 160 空间，统一放大 2×。
       // CSS 侧 buffer 320 → 显示 466（scale 1.456），视觉尺寸不变、线框更细腻。
+      real.scale(2, 2);
       CTX = makeCtx(real);
       // custom component only receives crown events while it owns crown focus
       var root = this.$element('root');
@@ -1435,29 +1298,30 @@
       }
       startSensors();
       startLoop();
-      keepAwake();
+      // 屏幕常亮：游戏期间不熄屏（真机需 manifest 声明 brightness feature）
+      try {
+        brightness.setKeepScreenOn({
+          keepScreenOn: true,
+          fail: function (data, code) { dlog('BZ keepOn fail=' + code); }
+        });
+      } catch (err) { dlog('BZ keepOn err ' + err); }
       // 关闭侧滑返回：屏蔽手势返回。manifest 里页面另配 followHand:disable 双保险。
       try { this.$page.setStopGestureQuit(1); } catch (err) { dlog('BZ stopGesture err ' + err); }
     },
     onShow() {
-      UI = this;
       var root = this.$element('root');
       if (root && root.requestFocus) {
         try { root.requestFocus(true); } catch (err) {}
       }
       if (CTX && !RUNNING) startLoop();
       startSensors();
-      // ⚠️ 关键：页面不可见/锁屏后系统会撤掉常亮，回到前台必须重设，
-      // 否则屏幕按系统超时熄灭——表现为"玩着玩着屏幕直接关了/像死机"。
-      keepAwake();
     },
     onHide() { dlog('BZ hide'); stopLoop(); stopSensors(); },
     onDestroy() {
       dlog('BZ destroy');
       stopLoop(); stopSensors();
       try { brightness.setKeepScreenOn({ keepScreenOn: false }); } catch (err) {}
-      CTX = null; REAL = null; UI = null;
-      DOM_LIVES = -1; DOM_CROSS = '';
+      CTX = null; REAL = null;
     },
 
     // --- single-touch: tap = fire, drag dx = turn, drag dy = drive ---
@@ -1519,11 +1383,6 @@
     ontouchcancel="onTouchEnd"
     @rotation="onRotate">
     <canvas id="game" class="game"></canvas>
-    <!-- v1.1.0: 准星与生命图标改由 DOM 层显示（只在状态变化时更新），canvas 每帧只画场景+雷达+分数 -->
-    <image if="{{crossOn}}" id="hudcross" class="hudcross" src="{{crossSrc}}"></image>
-    <div class="lives">
-      <image class="life" for="{{item in livesArr}}" src="/assets/images/hud_life.png"></image>
-    </div>
   </div>
 </template>
 
@@ -1543,30 +1402,5 @@
     background-color: #000000;
     transform: scale(1.45625);
     transform-origin: 0px 0px;
-  }
-  /* v1.1.0 DOM HUD（页面坐标 466×466 = 逻辑 160 × 2.9125） */
-  .hudcross {
-    position: absolute;
-    left: 204px;
-    top: 163px;
-    width: 58px;
-    height: 134px;
-  }
-  .lives {
-    position: absolute;
-    left: 2px;
-    top: 420px;
-    width: 466px;
-    height: 10px;
-    display: flex;
-    flex-direction: row;
-    justify-content: center;
-    align-items: center;
-  }
-  .life {
-    width: 24px;
-    height: 10px;
-    margin-left: 7px;
-    margin-right: 7px;
   }
 </style>

@@ -180,3 +180,18 @@ if (!SLOWMODE && G.mode === 1) {
 `frame()` 永远按 `TICK_MS=67` 渲染（标题/结束每 3 tick 画一次）。其余与 v1.1.0 相同（DOM HUD、坦克原模型、点数 avg 59.1/p99 85/max 94）。
 版本 1.1.1 / versionCode 14；产物 `dist/keep/battlezone-1.1.1-watch-square-debug.rpk`（120706B）；模拟器 boot v1.1.1 正常、无 ERR。
 **教训**：降载保险丝若恢复阈值高于正常基线，就等于永久降级；没有真机 r 数据不要瞎设阈值。这次真机日志是决定性的。
+
+## 9. v1.2.0：回退到 v1.0.4 的渲染基线（用户反复确认「1.0.4 绝对没那么卡」）
+
+- v1.1.1 真机复现（`E:/tmp/bz-lab/user_repro_111.log`，blueos-device.js log 240s）：
+  `00:29:22.8 boot v1.1.1` → `00:29:24.39 start v1.1.1` → f1/f3/f4/f5 r=34~53ms（标题）→ `00:29:29.125 f75 s=3 p=72 r=43`（坦克已进画面，无 cross 日志）→ **日志彻底中断**；
+  用户：「已复现，这次还卡死了」。无 QuickJS/JSError 报错 → 再次证明这不是 JS 异常；删降载后照样卡死，所以降载只是之前"变卡"的附加原因、不是根因。
+- 从 v1.0.5 起新增的内容（月亮/圆雷达/大准星 XCROSS/坦克生命图标 → 后来的精简、DOM HUD、15fps、降载）都没有被真机确认过流畅；
+  **唯一被用户确认不卡的是 v1.0.4（463c150）**。因此 v1.2.0 把 `src/pages/Game/index.ux` 完整回退为 v1.0.4：
+  旧 V 楔雷达、4 tick 准星（fire→菱形）、^ 形生命、无月亮、IN RANGE/LEFT/RIGHT/REAR 文字、BLOCKED、CTM `real.scale(2,2)`+`lineWidth=1`、PCAP=24、TICK=100（10fps），
+  无 DOM HUD、无 sensor 相关新代码变动（保持 v1.0.4 的 keepScreenOn onReady 等）。
+- 只加版本标记：manifest `versionName: 1.2.0`, `versionCode: 15`；日志 `BZ boot v1.2.0 render=104`、`BZ start v1.2.0`（在 startGame 开头加一行 dlog）。
+- 验证：离线 bench（v120）= v1.0.4 原值（PLAY avg 89.8 / p99 152 / max 160 / stroke 3.90 / maxPath 33）；
+  模拟器 build watch-square debug 1.2.0 成功（113421B），reload 后 `BZ boot v1.2.0 render=104`、`BZ start v1.2.0`、标题/开局旧 HUD 截图正常、无 ERR。
+  产物 `dist/keep/battlezone-1.2.0-watch-square-debug.rpk`；截图 `screenshots/watch-square_v1.2.0_play.png`。
+- **待用户真机验证 v1.2.0**：若回到 1.0.4 仍卡，就不是应用代码差异的问题（要考虑设备/系统/蓝牙日志/其他应用等）；若流畅，则后续任何可视化优化都要以 v1.0.4 为基线逐项真机验证。
