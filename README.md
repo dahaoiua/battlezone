@@ -12,6 +12,11 @@
 **v1.0.9 已回退；v1.0.10 = v1.0.8 的画面 + 新版本号**：v1.0.9 对坦克/准星/BLOCKED 的进一步简化被用户反馈
 「一点没流畅，坦克贴脸也看不清了」，已整版撤回（坦克 19 边模型、XCROSS 12 点、BLOCKED 矢量字全部恢复）。
 「每帧总点数」假设没能转化为真机体感提升，性能结论需重新评估（见 OPTIMIZATION.md §6）。
+**v1.1.0 目标 15fps**：`TICK_MS` 100→67ms；把准星、生命坦克图标搬到 **DOM `<image>` 层**（同原版折线生成的
+`hud_cross.png` / `hud_cross1.png` / `hud_life.png`，只在状态变化时更新数据绑定），canvas 每帧只画
+场景 + 雷达 + 分数 → 每帧点数 87.7→59.1（-33%）、14.9fps 下每秒点数与原 10fps 基本持平；
+坦克模型**不再精简**（原 19 边/24 点保留）、`XCROS1` 进射界图标照旧切换。降载保险丝改为 r>55ms 才降到 ~10fps，
+连续 90 个快帧后自动恢复 15fps（见 OPTIMIZATION.md §7）。
 
 ## 玩法
 
@@ -42,7 +47,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.0.10`（`versionCode` 12，画面与 1.0.8 相同；v1.0.9 已回退）。
+> 避免游戏中误触退出。当前版本 `1.1.0`（`versionCode` 13，15fps + DOM HUD 层）。
 
 ## 源码映射（porting notes）
 

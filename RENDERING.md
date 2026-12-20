@@ -442,3 +442,24 @@ v1.0.9 曾把机器人坦克 24→9 点、普通准星 12→8 点、`BLOCKED` �
 
 **教训**：离线点数模型只解释部分现象；继续按它砍视觉没有换来体感提升。后续优化必须先拿到真机新证据
 （`p=`、`r=`、是否 `BZ degrade`、掉帧场景），**不要再用「砍外观」来赌性能**。
+
+---
+
+## 14. v1.1.0：15fps —— 把准星/生命图标搬到 DOM 图片层
+
+用户要求「争取 15fps」。仅继续压 canvas 点数收效有限，v1.1.0 改为把**状态型静态 HUD**搬出 canvas：
+
+- `TICK_MS` 100→67ms（14.9fps）；标题/GAME OVER 每 3 tick 画一次（约 5fps，201ms）。
+- 准星（V_CROSS/V_CROSS1）与生命坦克（V_TANK）不再每帧用 canvas `drawVPolys` 画，而是由
+  `scripts/make_hud_assets.py` 用**同一套原版折线**生成 `hud_cross.png` / `hud_cross1.png` / `hud_life.png`，
+  通过模板里的 `<image>` 显示。`syncDomHud()` 只在状态变化（进入/离开射界、掉命）时改
+  `UI.crossSrc` / `UI.crossOn` / `UI.livesArr`——不做每帧 DOM 操作，`dlog('BZ cross=0/1/-')` 只在切换时打。
+- `BLOCKED` 矢量字（一次 ~40 点）→ `drawBlockedMark()` 4 点 ×；山脊采样 13→11 列。
+- 坦克模型保持 v1.0.8 原样（19 边/24 点），不再精简；雷达 8 边环/扫线/blip、弯月、分数、方向箭头保留。
+- 降载保险丝重调：15fps 的帧预算 67ms，旧 `r>40ms` 阈值会误降载 → 改为连续 6 帧 `r>55ms` 才降到 ~10fps 档
+  （每 3 tick 跳 1 次渲染，`step` 仍每 tick），连续 90 个渲染帧 `r<25ms` 恢复 15fps。日志 `BZ degrade fps=10` / `BZ recover fps=15`。
+
+离线（3000 tick seeded）：每帧 avg 87.7→**59.1**、p99 85、max 94、stroke 2.59/帧；机器人可见帧 avg 74.8 / max 94；
+14.9fps 下每秒点数 882/s（v1.0.10 10fps 为 869/s）≈ 持平，但每帧轻 33%、帧率 +50%。
+模拟器日志 f50→f75 用 1.683s = 14.9fps、p=55~64，无 ERR/degrade；截图与 DOM/XROS1 切换验证见 `OPTIMIZATION.md` §7。
+**真机未验证**；看 `BZ boot v1.1.0` / `BZ start v1.1.0` 与 `p=`、`r=`、`degrade`、`recover` 日志。

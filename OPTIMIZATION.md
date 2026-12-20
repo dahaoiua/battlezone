@@ -114,3 +114,49 @@ if (!SLOWMODE && G.mode === 1) {
   **不要再在没有真机证据的情况下继续砍视觉细节**；后续要先从真机日志/用户复现里找新证据
   （例如：v1.0.10 帧日志的 `p=`、`r=`、是否触发 `BZ degrade fps=5`、掉帧发生的具体场景）。
 - 保留 v1.0.8 的自适应降载兜底（正常不触发、不改视觉），作为「万一很慢就 5fps 而不是死机」的保险丝。
+
+## 7. v1.1.0：争取 15fps —— 把静态 HUD 搬出 canvas 到 DOM 图片层
+
+用户（v1.0.10 后）：「还是太卡了，还是优化一下吧，争取15fps」。
+前几版只在 canvas 里减点，效果有限；这一版做**结构改动**：
+
+### 7.1 改动
+
+1. **帧率 10→15fps**：`TICK_MS` 100→67ms（`DT=0.067`）。标题 / GAME OVER 仍约 5fps（每 3 tick 画一次 ≈ 201ms）。
+2. **准星 + 生命坦克图标搬出 canvas → DOM `<image>`**：
+   - `scripts/make_hud_assets.py` 用与 canvas 相同的原版折线生成
+     `src/assets/images/hud_cross.png`（XCROSS）、`hud_cross1.png`（XCROS1）、`hud_life.png`（V_TANK）；
+   - 模板增加 `<image if="{{crossOn}}" class="hudcross" src="{{crossSrc}}">` 与
+     `.lives`（flex 居中）里 `for="{{item in livesArr}}"` 的 `hud_life.png`；
+   - `syncDomHud()` 只在状态变化时改数据绑定（进入/离开射界 → `crossSrc`；掉命 → `livesArr`），每帧不做 DOM 操作；
+     `dlog('BZ cross=0/1/-')` 只在切换时打一行。
+   - canvas 的 `drawLives()` / `drawCrosshair()` 调用已移除（12~14 + 14~21 点/帧）。
+3. **BLOCKED 矢量字**（7 字形 ≈ 40 点/次）→ `drawBlockedMark()` 4 点折线 ×（v1.0.9 用过，用户没有反对这个）。
+4. **山脊采样** 13→11 列（`sx = 8 + i*14.4`），省 2 点/帧。
+5. **降载保险丝重调（重要隐患）**：v1.0.8 的旧阈值是 `r>40ms` → 在 15fps（一帧预算 67ms）下 40~55ms 是正常的，
+   会被误降载；改为连续 6 帧 `r>55ms` 才降到 **~10fps 档**（每 3 tick 跳 1 次渲染，`step(DT)` 仍每 tick 跑、速度不变）；
+   降载后连续 90 个渲染帧 `r<25ms` 自动恢复 15fps（日志 `BZ degrade fps=10 ...` / `BZ recover fps=15`）。
+   `startGame()` 重置这些状态。**这也可能是 v1.0.8~v1.0.10 真机体感「没变流畅」的原因之一：旧阈值若被触发，实际只有 5fps。**
+6. **保留**：坦克模型不精简（19 边/24 点原样）、雷达 8 边环/扫线/blip、弯月、分数、方向箭头、320 buffer、PCAP 24。
+
+### 7.2 离线数据（同种子 3000 tick；v1.1.0 每 tick 67ms ⇒ 15fps）
+
+| 版本 | fps | 每帧 avg | p90 / p99 / max | stroke/帧 avg | 每秒点数（avg×fps） |
+| --- | ---: | ---: | --- | ---: | ---: |
+| v1.0.4 | 10 | 89.8 | 127 / 152 / 160 | 3.90 | 898 |
+| v1.0.10 | 10 | 87.7 | 107 / 133 / 148 | 3.87 | 869 |
+| **v1.1.0** | **14.9** | **59.1** | **70 / 85 / 94** | **2.59** | **882** |
+
+- 机器人可见帧：avg 74.8、p99 94、max 94（v1.0.10：106.9 / 139 / 148）；机器人仍是原来的 24 点模型（机器人点数 avg 27.8 / max 28）。
+- 单帧最大 94（v1.0.10 148）；>100 点的帧 0%（v1.0.10 18%）；maxPath 33 不变。
+- 假时钟单测：慢 60ms/tick → 连续 6 帧触发 `BZ degrade fps=10`，40 tick 渲染 28 帧（≈10fps）；`G.t` 速度不变。
+- **真机未验证**；仍需看日志 `BZ boot v1.1.0` / `BZ start v1.1.0` / `p=` / `r=` / `degrade` / `recover`。
+
+### 7.3 模拟器验证（Studio watch-square 390×450）
+
+- 构建 `watch-square debug 1.1.0`（versionCode 13）成功；日志标题 f2..f5 间隔 200ms、游戏 f50→f75 用 1.683s（**14.9fps**）、
+  `p=55~64`、`s=2~3`，无 `BZ ERR`、无 `BZ degrade`。
+- 截图确认：DOM 准星 XCROSS 与 canvas 原版形状一致、3 个生命坦克图标位置对齐；受击后 lives=2→1 → DOM 图标同步变 2→1；
+  临时强制 fire 测试（已撤）确认 `cross=1` 时切换 XCROS1 图正常；雷达/分数/山脉/箭头正常。
+  截图：`screenshots/watch-square_v1.1.0_play.png`、`watch-square_v1.1.0_lock.png`。
+- 产物：`dist/keep/battlezone-1.1.0-watch-square-debug.rpk`。

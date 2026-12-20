@@ -37,7 +37,8 @@
   const NEAR = 700, FAR = 45000;     // near / far clip (world units)
   const HALF = 32768, SPAN = 65536;  // field half-size / full wrap
   const PI = Math.PI, TWO_PI = Math.PI * 2;
-  const TICK_MS = 100;               // 10 fps (分段 stroke 后每帧 ≤5 次，50 次/秒 < 85 红线)
+  const TICK_MS = 67;                // v1.1.0: 15 fps（100→67ms）。准星/生命图标已移出 canvas 到 DOM，
+                                     // 每帧 canvas 总点数 ~87→~55，15fps 的每秒负载不高于原来 10fps。
   const DT = TICK_MS / 1000;
   const COL = '#63ff9e';             // phosphor green, opaque only
   const DEBUG_LOG = true;            // TEMP: device diagnostics (set false for release)
@@ -330,7 +331,7 @@
   // v1.0.8: 删掉 LEFT / RIGHT / REAR / IN RANGE 四个逐帧闪烁的矢量字标签。
   // 它们不是原版 HUD，是后来自加的辅助提示，却平均吃掉 ~12 点/帧（峰值 >30）。
   // 方向提示改用 3 点折线箭头（drawDirHint），"进入射程"已经由大准星 XCROS1 形态表达。
-  const L_BLOCKED = makeLabel('BLOCKED', 80, 107, 1.4, 5.6, true);
+  // v1.1.0: BLOCKED 矢量字（一次 ~40 点）也删掉，改 drawBlockedMark() 的 4 点 ×。
 
   // ------------------------------------------------------------------ original 2D vectors
   //  Exact polylines from BZMTNS.MAC (Atari Battlezone 1980), pre-allocated at init.
@@ -610,13 +611,13 @@
     // horizon line
     ln(12, hy, CW - 12, hy);
 
-    // scrolling mountain ridge: 13 sample columns -> 13 canvas ops
+    // scrolling mountain ridge: 11 sample columns (v1.1.0: was 13) -> 11 canvas points/frame
     var a = G.pang % TWO_PI;
     if (a < 0) a += TWO_PI;
     var camMx = a * MTN_RAD;
-    var cols = 13, i, sx, m, u, i0, f, i1, h, y;
+    var cols = 11, i, sx, m, u, i0, f, i1, h, y;
     for (i = 0; i < cols; i++) {
-      sx = 8 + i * 12;
+      sx = 8 + i * 14.4;
       m = camMx + (sx - CX) / MTN_K;
       u = (m / MTN_CYC) * RIDGE_N;
       u = u - Math.floor(u / RIDGE_N) * RIDGE_N;
@@ -763,24 +764,17 @@
     }
   }
 
-  function drawLives() {
-    // Original TANKS vector (side-view tank, source x 0..60 y 0..18) per remaining life.
-    var n = G.lives, i, bx;
-    for (i = 0; i < n; i++) {
-      bx = CX + (i - (n - 1) * 0.5) * 13 - 2;
-      drawVPolys(V_TANK, bx, 147, 0.15, -0.15);
-    }
-  }
+  // v1.1.0: 生命图标（V_TANK）与准星（V_CROSS / V_CROSS1）不再由 canvas 每帧绘制，
+  // 改由 DOM 层两张 <image> 显示（scripts/make_hud_assets.py 用同一套折线生成
+  // src/assets/images/hud_life.png、hud_cross.png、hud_cross1.png）。这样保留了
+  // 原版像素形状，却把每帧 canvas 点数从 ~87 降到 ~55，才够 15fps 的预算。
+  // 状态变化时才更新数据绑定（syncDomHud），不是每帧改 DOM。
 
-  function drawCrosshair() {
-    var fire = false;
-    if (G.rob.on) {
-      var dx = wrapD(G.rob.x - G.px), dy = wrapD(G.rob.y - G.py);
-      var err = normAng(Math.atan2(dy, dx) - G.pang);
-      if (err > -0.17 && err < 0.17) fire = true;
-    }
-    // Original XCROSS / XCROS1 sight frame (source x±75, y±175), centred on screen.
-    drawVPolys(fire ? V_CROSS1 : V_CROSS, CX, CY - 1, 0.115, -0.115);
+  // 受阻提示：4 点折线 "×"（代替原来 ~40 点的 BLOCKED 矢量字标签）。
+  function drawBlockedMark() {
+    var y = 112;
+    ln(CX - 6, y - 6, CX + 6, y + 6);
+    ln(CX + 6, y - 6, CX - 6, y + 6);
   }
 
   // 方向提示：屏幕两侧的折线箭头（目标在左/右），身后时底部一个小菱形。
@@ -815,11 +809,10 @@
     }
     drawRadar();
     drawDigits(G.score, 12, 48, 1.6, 6.4, true, false);
-    drawLives();
-    drawCrosshair();
+    // 准星 / 生命图标由 DOM 层显示（见 syncDomHud）。
     if (G.mode === 1) {
       if (G.blockT > 0) {
-        if (flash) drawLabel(L_BLOCKED);
+        if (flash) drawBlockedMark();
       } else if (G.rob.on) {
         if (flash) drawDirHint();
       }
@@ -864,8 +857,8 @@
   }
 
   function startGame() {
-    dlog('BZ start v1.0.10');
-    SLOWMODE = false; SLOWCNT = 0; DEGFLIP = 0;   // 新一局重新评估负载
+    dlog('BZ start v1.1.0');
+    SLOWMODE = false; SLOWCNT = 0; FASTCNT = 0; DEGTICK = 0;   // 新一局重新评估负载
     G.mode = 1; G.t = 0;
     G.px = 0; G.py = -22000; G.pang = 0.22;
     G.lives = 3; G.score = 0; G.kills = 0; G.nextBonus = 20;
@@ -1316,21 +1309,61 @@
     updateHud(dt);
   }
 
+  // ------------------------------------------------------------------ DOM HUD (v1.1.0)
+  // 准星与生命图标只是「状态变化时才变」的静态 HUD：交给 DOM 层显示（图片素材），
+  // canvas 每帧只画 3D 场景 + 雷达 + 分数。只有状态变化时（进入/离开射界、掉命）
+  // 才写 UI.xxx 触发一次数据绑定，每帧不做 DOM 操作。
+  var UI = null;                // page 实例（onReady 里赋值）
+  var DOM_LIVES = -1;           // 当前 DOM 显示的生命图标数
+  var DOM_CROSS = '';           // 当前 DOM 准星图片路径（'' = 隐藏）
+  function makeLivesArr(n) {
+    var a = [];
+    for (var i = 0; i < n; i++) a.push(i);
+    return a;
+  }
+  function syncDomHud() {
+    if (!UI) return;
+    var play = (G.mode === 1 || G.mode === 2);
+    var n = play ? G.lives : 0;
+    if (n !== DOM_LIVES) {
+      DOM_LIVES = n;
+      UI.livesArr = makeLivesArr(n);
+    }
+    var src = '';
+    if (play) {
+      var fire = false;
+      if (G.rob.on) {
+        var dx = wrapD(G.rob.x - G.px), dy = wrapD(G.rob.y - G.py);
+        var err = normAng(Math.atan2(dy, dx) - G.pang);
+        if (err > -0.17 && err < 0.17) fire = true;
+      }
+      src = fire ? '/assets/images/hud_cross1.png' : '/assets/images/hud_cross.png';
+    }
+    if (src !== DOM_CROSS) {
+      DOM_CROSS = src;
+      dlog('BZ cross=' + (src ? (fire ? '1' : '0') : '-'));
+      if (src) { UI.crossSrc = src; UI.crossOn = true; }
+      else { UI.crossOn = false; }
+    }
+  }
+
   // ------------------------------------------------------------------ frame loop
   var SLOWFLIP = 0;
-  // 自适应降载保险丝：真机日志里流畅帧 r≈3~11ms，卡顿帧 r≈35~61ms。
-  // 若游戏帧连续 6 帧 r>40ms，说明设备已经处理不过来：只把「渲染」隔帧做（10fps→5fps），
-  // step(DT) 仍然每 tick 执行，游戏速度不变。这是静态削减负载之后的兜底，正常情况下不会触发。
-  var SLOW_FRAME_MS = 40;
-  var SLOWMODE = false, SLOWCNT = 0, DEGFLIP = 0;
+  // 自适应降载保险丝（v1.1.0 按 15fps 重调）：一帧预算 67ms，r 到 40~55ms 仍来得及 15fps，不算慢。
+  // 只有连续 6 帧 r>55ms（真处理不过来）才跳到 10fps 档：每 3 tick 跳 1 次渲染，
+  // step(DT) 仍然每 tick 执行，游戏速度不变。恢复：连续 90 个渲染帧 r<25ms（约 9 秒）→ 回 15fps。
+  // 注：v1.0.8 的旧阈值是 40ms → 若真机 r 在 40~55ms 之间会被误降载到 5fps，反而显得更卡。
+  var SLOW_FRAME_MS = 55;
+  var SLOWMODE = false, SLOWCNT = 0, FASTCNT = 0, DEGTICK = 0;
   function frame() {
     if (!RUNNING || !CTX) return;
     if (G.mode === 0 || G.mode === 3) {
-      SLOWFLIP ^= 1;
-      if (SLOWFLIP) { step(DT); return; }   // static screens redraw at ~4 fps
+      SLOWFLIP++;
+      if (SLOWFLIP < 3) { step(DT); return; }   // 标题/结束画面每 3 tick 画一次 ≈ 5fps（67ms×3=201ms）
+      SLOWFLIP = 0;
     } else if (SLOWMODE) {
-      DEGFLIP ^= 1;
-      if (DEGFLIP) { step(DT); return; }    // degraded: logic every tick, render every other tick
+      DEGTICK++;
+      if (DEGTICK % 3 === 1) { step(DT); return; }   // 降载档：每 3 tick 跳 1 次渲染 → 约 10fps
     }
     var t0 = Date.now();
     STROKES = 0;
@@ -1338,17 +1371,25 @@
     try {
       step(DT);
       render();
+      syncDomHud();
     } catch (err) {
       dlog('BZ ERR ' + err);
     }
     var took = Date.now() - t0;
     FCOUNT++;
-    if (!SLOWMODE && G.mode === 1) {
-      if (took > SLOW_FRAME_MS) {
-        SLOWCNT++;
-        if (SLOWCNT >= 6) { SLOWMODE = true; dlog('BZ degrade fps=5 took=' + took); }
+    if (G.mode === 1) {
+      if (!SLOWMODE) {
+        if (took > SLOW_FRAME_MS) {
+          SLOWCNT++;
+          if (SLOWCNT >= 6) { SLOWMODE = true; FASTCNT = 0; dlog('BZ degrade fps=10 took=' + took); }
+        } else {
+          SLOWCNT = 0;
+        }
+      } else if (took < 25) {
+        FASTCNT++;
+        if (FASTCNT >= 90) { SLOWMODE = false; SLOWCNT = 0; FASTCNT = 0; dlog('BZ recover fps=15'); }
       } else {
-        SLOWCNT = 0;
+        FASTCNT = 0;
       }
     }
     if (DEBUG_LOG && (FCOUNT <= 5 || (FCOUNT % 25) === 0)) {
@@ -1381,11 +1422,15 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot v1.0.10 scaleInProxy=' + GAME_SCALE);
+  dlog('BZ boot v1.1.0 scaleInProxy=' + GAME_SCALE);
 
   // ============================================================================
   export default {
-    data: {},
+    data: {
+      livesArr: [],                          // DOM 生命图标列表（syncDomHud 仅在命数变化时改）
+      crossSrc: '/assets/images/hud_cross.png',
+      crossOn: false                         // 仅在游戏中显示准星
+    },
     onInit() { dlog('BZ onInit'); },
     onReady() {
       if (CTX) return;                  // canvas context must be created only once
@@ -1396,6 +1441,7 @@
       dlog('BZ ctx=' + !!real + ' w=' + canvas.width + ' h=' + canvas.height);
       if (!real) return;
       REAL = real;
+      UI = this;                        // DOM HUD 数据绑定用的 page 实例
       // 高分辨率：canvas buffer 320×320，绘制坐标仍是 160 空间。
       // ⚠️ 不再用 real.scale(2,2)：CTM scale 累积且不可重置，context 重建后会丢失，
       //    导致 clearRect 只清 1/4 屏、画面压扁残留（真机卡死根因）。
@@ -1414,6 +1460,7 @@
       try { this.$page.setStopGestureQuit(1); } catch (err) { dlog('BZ stopGesture err ' + err); }
     },
     onShow() {
+      UI = this;
       var root = this.$element('root');
       if (root && root.requestFocus) {
         try { root.requestFocus(true); } catch (err) {}
@@ -1429,7 +1476,8 @@
       dlog('BZ destroy');
       stopLoop(); stopSensors();
       try { brightness.setKeepScreenOn({ keepScreenOn: false }); } catch (err) {}
-      CTX = null; REAL = null;
+      CTX = null; REAL = null; UI = null;
+      DOM_LIVES = -1; DOM_CROSS = '';
     },
 
     // --- single-touch: tap = fire, drag dx = turn, drag dy = drive ---
@@ -1491,6 +1539,11 @@
     ontouchcancel="onTouchEnd"
     @rotation="onRotate">
     <canvas id="game" class="game"></canvas>
+    <!-- v1.1.0: 准星与生命图标改由 DOM 层显示（只在状态变化时更新），canvas 每帧只画场景+雷达+分数 -->
+    <image if="{{crossOn}}" id="hudcross" class="hudcross" src="{{crossSrc}}"></image>
+    <div class="lives">
+      <image class="life" for="{{item in livesArr}}" src="/assets/images/hud_life.png"></image>
+    </div>
   </div>
 </template>
 
@@ -1510,5 +1563,30 @@
     background-color: #000000;
     transform: scale(1.45625);
     transform-origin: 0px 0px;
+  }
+  /* v1.1.0 DOM HUD（页面坐标 466×466 = 逻辑 160 × 2.9125） */
+  .hudcross {
+    position: absolute;
+    left: 204px;
+    top: 163px;
+    width: 58px;
+    height: 134px;
+  }
+  .lives {
+    position: absolute;
+    left: 2px;
+    top: 420px;
+    width: 466px;
+    height: 10px;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+    align-items: center;
+  }
+  .life {
+    width: 24px;
+    height: 10px;
+    margin-left: 7px;
+    margin-right: 7px;
   }
 </style>
