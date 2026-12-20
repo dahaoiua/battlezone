@@ -492,13 +492,21 @@
   }
 
   // 薄代理：把真 context 包起来，自动做分段。所有绘制原语都走它。
+  //  ⚠️ 真机卡死根因修复（v1.0.7）：BlueOS canvas 的 scale() 是累积、不可重置的，
+  //  且系统可能在页面 layout / 切后台返回时重建 context，导致 onReady 里那一次
+  //  real.scale(2,2) 丢失。一旦丢失，clearRect(0,0,160,160) 只清 buffer 左上 1/4，
+  //  新内容挤在左上、右下残留旧帧线条 → 画面压扁/发散 → 几秒后原生层崩溃。
+  //  修法：不再依赖 CTM scale，把 2× 放大做进代理层（GAME_SCALE），
+  //  clearRect 永远清整个 buffer。绘制坐标与逻辑坐标解耦，CTM 状态无关。
+  var GAME_SCALE = 2;   // 160 逻辑坐标 -> 320 buffer
   function makeCtx(r) {
     return {
-      moveTo: function (x, y) { segCheck(); r.moveTo(x, y); PN++; },
-      lineTo: function (x, y) { r.lineTo(x, y); PN++; },
+      moveTo: function (x, y) { segCheck(); r.moveTo(x * GAME_SCALE, y * GAME_SCALE); PN++; },
+      lineTo: function (x, y) { r.lineTo(x * GAME_SCALE, y * GAME_SCALE); PN++; },
       beginPath: function () { r.beginPath(); PN = 0; },
       stroke: function () { if (PN > 0) { r.stroke(); STROKES++; PN = 0; } },
-      clearRect: function () { r.clearRect.apply(r, arguments); },
+      // 永远清整个 buffer（320×320），不依赖 CTM scale 是否还在
+      clearRect: function () { r.clearRect(0, 0, CW * GAME_SCALE, CH * GAME_SCALE); },
       set strokeStyle(v) { r.strokeStyle = v; },
       set lineWidth(v) { r.lineWidth = v; },
       set lineCap(v) { r.lineCap = v; }
@@ -790,7 +798,8 @@
     // style 必须在任何分段 stroke 之前设好：分段发生在 moveTo 里，比末尾 stroke 早。
     // 且实测 BlueOS 的 style 不跨帧保持，所以每帧都要重设。
     CTX.strokeStyle = COL;
-    CTX.lineWidth = 1;
+    CTX.lineWidth = GAME_SCALE;   // 之前靠 CTM scale(2,2) 把 1 逻辑px 变 2 物理px；
+                                  // 现在放大移到代理层，这里显式设 2 保持线宽一致
     CTX.beginPath();
     drawTerrain();
     if (G.mode === 0) {
@@ -1316,7 +1325,7 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot');
+  dlog('BZ boot v1.0.7 scaleInProxy=' + GAME_SCALE);
 
   // ============================================================================
   export default {
@@ -1331,9 +1340,11 @@
       dlog('BZ ctx=' + !!real + ' w=' + canvas.width + ' h=' + canvas.height);
       if (!real) return;
       REAL = real;
-      // 高分辨率：canvas buffer 320×320，绘制坐标仍是 160 空间，统一放大 2×。
+      // 高分辨率：canvas buffer 320×320，绘制坐标仍是 160 空间。
+      // ⚠️ 不再用 real.scale(2,2)：CTM scale 累积且不可重置，context 重建后会丢失，
+      //    导致 clearRect 只清 1/4 屏、画面压扁残留（真机卡死根因）。
+      //    放大 2× 已移入 makeCtx 代理层（GAME_SCALE），与 CTM 状态无关。
       // CSS 侧 buffer 320 → 显示 466（scale 1.456），视觉尺寸不变、线框更细腻。
-      real.scale(2, 2);
       CTX = makeCtx(real);
       // custom component only receives crown events while it owns crown focus
       var root = this.$element('root');

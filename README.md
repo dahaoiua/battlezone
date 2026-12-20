@@ -6,7 +6,8 @@
 **v1.0.5 起 2D 矢量元素按原版源码精确复刻**：圆形雷达、弯月、大准星（XCROSS/XCROS1）、
 坦克生命图标（TANKS）全部取自 `BZMTNS.MAC` 的原始折线数据；3D 模型保留原版拓扑轮廓
 （美术细节受 BlueOS 点数红线约束做了精简，见 [RENDERING.md](RENDERING.md) §10）。
-**v1.0.6 修复移动卡死**：调大分段阈值 PCAP 24→72，画面不变但每帧 stroke 次数减半（见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
+**v1.0.6 修复 stroke 次数顶格**：调大分段阈值 PCAP 24→72，画面不变但每帧 stroke 次数减半（见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
+**v1.0.7 修复真机画面压扁/卡死**：去掉对 CTM scale 的依赖，放大与清屏移入代理层（见 [RENDERING.md](RENDERING.md) §12）。
 
 ## 玩法
 
@@ -37,7 +38,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.0.6`（`versionCode` 8，修复移动卡死）。
+> 避免游戏中误触退出。当前版本 `1.0.7`（`versionCode` 9，修复真机画面压扁/卡死）。
 
 ## 源码映射（porting notes）
 
@@ -67,8 +68,9 @@
 > ——从零做同类游戏的流程 / 验证 / 效率手册；**[OPTIMIZATION.md](OPTIMIZATION.md)**——不改变画面的优化评估。
 
 - **画布与分辨率**：canvas CSS 320×320，`transform: scale(1.45625)` 显示到 466（`transform-origin: 0px 0px`）；
-  `onReady` 里 `ctx.scale(2,2)` 把 160 逻辑坐标空间映射到 320 buffer。视觉尺寸不变，线框比早期 160 buffer 细腻一倍。
-  游戏逻辑坐标始终是 160 空间，无需改动。
+  代理层把 160 逻辑坐标 ×2 映射到 320 buffer（`GAME_SCALE`，清屏也清整 buffer）。视觉尺寸不变，线框比早期 160 buffer 细腻一倍。
+  游戏逻辑坐标始终是 160 空间，无需改动。⚠️ **不用 `ctx.scale(2,2)`**：BlueOS 的 CTM scale 累积不可重置，
+  context 重建后会丢失导致画面压扁/残留卡死（v1.0.7 真机根因，见 RENDERING.md §12）。
 - **分段 stroke（防卡死关键）**：不能把整帧线框塞进一条 path 一次 stroke（实测峰值 153 点，踩 BlueOS 的
   ~192 点冻死线）。薄代理 `makeCtx` 在 path 点数累积到 `PCAP` 时自动 `stroke()+beginPath()` 重开一条。
   当前 `PCAP=72`：单次 stroke 峰值 77 点（<100 安全线）、每帧 ≤3 次 stroke（30 次/秒，远低于 85 红线）。

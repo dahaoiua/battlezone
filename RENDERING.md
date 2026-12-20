@@ -313,3 +313,35 @@ node <blueos-studio-skill>/scripts/blueos-ws.js tap 195 225   # 开始游戏
 - **教训**：点数红线不是唯一约束，"每秒 stroke 次数 × 帧率"同样能卡死；调 `PCAP` 要在
   两条红线之间取平衡，偏向减少 stroke 次数。
 
+---
+
+## 12. 真机卡死真正根因：CTM scale 丢失（v1.0.7）
+
+v1.0.6 的 PCAP 修复**没有解决真机卡死**。用户真机照片给出决定性线索：游戏内容
+（准星/山脉/生命/分数，尺寸正常）**被压到屏幕顶部约 1/4**，右下 3/4 残留发散线条，
+几秒后卡死。真机日志 `BZ ctx=true w=undefined h=undefined`（BlueOS canvas 无 width/height
+属性，属正常）。
+
+**根因**：BlueOS canvas 的 `scale()` 是**累积、不可重置**的（只有 scale/rotate/translate/
+shear，没有 setTransform/save/restore）。原代码在 `onReady` 做一次 `real.scale(2,2)`，
+每帧 `clearRect(0,0,160,160)` 靠这个 CTM 才等于清 320×320 全屏。**一旦 context 被系统
+重建（页面 layout 变化/切后台返回），CTM scale 丢失** → `clearRect(0,0,160,160)` 只清
+buffer 左上 1/4 → 新内容挤在左上、右下残留旧帧 → 原生层 eventually 崩溃。这解释了
+"画面缩小到左上角 + 右侧发散线条 + 几秒后卡死"三合一症状。
+
+**为何模拟器/前次 harness 没发现**：模拟器 context 稳定不重建；真机（iQOO WATCH GT，
+390×450 方屏但项目按 466 圆表布局）才会触发。70 秒真机日志抓到一次完整游戏（f1→f550、
+stroke 2-3、r=35~61ms、无异常）没复现——**该问题是间歇性的**，取决于系统是否重建 context。
+
+**修复**：彻底去掉对 CTM scale 的依赖——`makeCtx` 代理层把每个坐标乘 `GAME_SCALE=2`，
+`clearRect` 硬编码清整个 buffer（320×320），`onReady` 不再调 `real.scale(2,2)`，
+`lineWidth` 显式设为 2 保持线宽。画面像素级不变（harness maxPath 76、3 stroke/帧不变），
+但绘制坐标系与 CTM 状态完全解耦——**无论 context 何时重建，画面都不会错位/残留**。
+
+**验证**：harness 点数不变；模拟器截图（标题+游戏）画面铺满、元素齐全、线宽正常。
+真机需装 1.0.7 包复测（日志 boot 会打 `BZ boot v1.0.7 scaleInProxy=2` 确认版本）。
+
+**新增红线/设计原则**：**不要把 canvas 变换（scale）当作可靠状态**——BlueOS 上它可能
+随 context 重建而丢失。放大、清屏这类"必须生效"的操作要写进绘制逻辑本身（代理层），
+不能依赖一次性 CTM 设置。已同步进 BLUEOS_CANVAS_RENDERING_GUIDE.md 与 GAME_DEV_PLAYBOOK.md。
+

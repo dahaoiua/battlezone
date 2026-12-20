@@ -53,6 +53,7 @@ stroke 次数×帧率爆红线同样卡死——且画面点数没变、极难�
 | 几帧内冻死 | 一次 stroke 点数超 100，或 stroke 次数×帧率超 85 |
 | 只有一半画面 | canvas 父链套了 absolute 包裹层 → 展平 |
 | 移动几帧卡死 | 每帧 stroke 次数顶格 → 调大 PCAP（见 OPTIMIZATION.md） |
+| 画面压扁到左上角 + 右下残留线条 + 几秒后卡死 | **CTM scale 丢失**（真机 context 重建）→ 放大/清屏移入代理层，不依赖 scale（见通用指南 §3.8） |
 | 模拟器偶发 ErrExit | 反复 reload 的竞态假象 → stop+start，只 reload 一次 |
 | 颜色不对/忽明忽暗 | rgba/渐变 → 只用 #rrggbb |
 
