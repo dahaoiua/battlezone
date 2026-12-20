@@ -150,15 +150,22 @@
     [-40,-40,-48, -40,-40,-8, -40,40,-8, -40,40,-48, 80,0,-28],
     [4,1, 1,0, 0,3, 3,4, 4,2, 2,3]
   );
-  // 5 : robot tank hull (TNKTBL). v1.0.9: 机器人「进画面时掉帧」的主因——它每帧最多多画
-  //     29 个点（24 点车体 + 5 点雷达碟），把本来 ~80 点的画面推到 100~148 点。
-  //     只保留最外侧车体轮廓环（6 条边 → 一条 7 点 trail）+ 一根炮管中线（2 点）：
-  //     原 19 条边里的炮塔顶/舱盖线/双矩形炮管（共 17 点）在手表分辨率下是纯细节。
-  //     6 个顶点 + 2 个炮管端点，8 个顶点，两条 trail，共 9 点（原来 24 点）。
+  // 5 : robot tank hull (TNKTBL, lite 19 edges: lower hull ring + belt line +
+  //     turret top + gun bars).  Inner detail lines of TNKOBJ were dropped and
+  //     the separate TREAD strips are omitted to stay inside the frame budget.
   addModel(
-    [968,-512,-320, -736,-512,-320, -1024,-568,-208, 1248,-568,-208, 1248,568,-208, 968,512,-320,
-     -128,0,-8, 1120,0,-8],
-    [0,1, 1,2, 2,3, 3,4, 4,5, 5,0, 6,7]
+    [-736,-512,-320, -736,512,-320, 968,512,-320, 968,-512,-320,
+     -1024,-568,-208, -1024,568,-208, 1248,568,-208, 1248,-568,-208,
+     -680,-344,-120, -680,344,-120, 680,344,-120, 680,-344,-120,
+     -512,-168,48, -512,168,48,
+     -128,-40,-8, -128,40,-8, 128,40,-48, 128,-40,-48,
+     1120,40,-8, 1120,40,-48, 1120,-40,-8, 1120,-40,-48,
+     -512,0,48, -512,0,80],
+    [3,0, 0,4, 4,7, 7,6, 6,2, 2,3,
+     7,11, 11,10, 10,6,
+     12,13,
+     14,20, 20,18, 18,15, 15,14,
+     14,17, 17,16, 16,19, 19,21, 21,17]
   );
   // 6 : robot radar dish (RDRTBL, lite 4-edge bowl outline)
   addModel(
@@ -323,8 +330,7 @@
   // v1.0.8: 删掉 LEFT / RIGHT / REAR / IN RANGE 四个逐帧闪烁的矢量字标签。
   // 它们不是原版 HUD，是后来自加的辅助提示，却平均吃掉 ~12 点/帧（峰值 >30）。
   // 方向提示改用 3 点折线箭头（drawDirHint），"进入射程"已经由大准星 XCROS1 形态表达。
-  // v1.0.9: 再删掉 BLOCKED 矢量字（7 个字 ≈ 40 点/次！它正好在「坦克贴近/撞到障碍」时闪，
-  // 是坦克画面掉帧的尖峰来源：把 90 点的帧顶到 138）。改用 4 点 "×" 折线标记（drawBlockedMark）。
+  const L_BLOCKED = makeLabel('BLOCKED', 80, 107, 1.4, 5.6, true);
 
   // ------------------------------------------------------------------ original 2D vectors
   //  Exact polylines from BZMTNS.MAC (Atari Battlezone 1980), pre-allocated at init.
@@ -337,11 +343,9 @@
     [496,160,493,124,481,112,457,112,481,100,505,112,507,148,483,163,458,151,457,112]
   ];
   //  XCROSS / XCROS1: the big sight frame (XCROS1 = "in firing range" variant).
-  //  v1.0.9: 普通准星 XCROSS 从 12 点减到 8 点：去掉两个横杆两端的 4 点「钩」，
-  //  改成直横杆（|— —| 式准星框，上下竖线保留）。进射界仍切 14 点的 XCROS1 提示锁定。
   const V_CROSS = [
-    [0,-175,0,-75], [-75,-75,75,-75],
-    [75,75,-75,75], [0,75,0,175]
+    [0,-175,0,-75], [-75,-50,-75,-75,75,-75,75,-50],
+    [75,50,75,75,-75,75,-75,50], [0,75,0,175]
   ];
   const V_CROSS1 = [
     [0,-175,0,-75,0,-35], [-35,-35,-75,-75,75,-75,35,-35],
@@ -412,8 +416,6 @@
   // v1.0.5 加完复刻元素后总点数 +35/帧 → 卡死；v1.0.6 只把 PCAP 调到 72（stroke 变少、
   // 单条 path 变长到 84 点）并没有减少负载；v1.0.7 也仍停在 126 点/帧，所以还是卡+死机。
   // 结论：控制每帧总点数（原生绘制量），PCAP=24 与总点数 ≤ v1.0.4 一起回到已知稳定区。
-  // v1.0.9：坦克一进画面就掉帧 —— 机器人模型 24→9 点、雷达碟按距离 LOD、BLOCKED 40 点字
-  //   →4 点 ×、普通准星 12→8；总体 avg ~81、机器人可见帧 avg ~87（v1.0.4 同场景 104）。PCAP 仍 24。
   var PCAP = 24;         // 最长单条 trail 19 点 → 单条最多 24+19=43 点
   var STROKES = 0;       // 本帧 stroke 次数（诊断用）
   var PTSF = 0;          // 本帧 moveTo+lineTo 总点数（诊断用：真机原生绘制负载的主指标）
@@ -662,9 +664,7 @@
     var r = G.rob;
     if (!r.on) return;
     drawModel(MID_TANK, r.x, r.y, r.ang, 0);
-    // v1.0.9: 雷达碟 LOD——只在近处（dist<7000，坦克已在屏幕上占 ~45 逻辑像素宽）才画这 5 点；
-    // 远处它只有几个屏像素，看不见却每帧多 5 点。G.dist 由 updateHud 每帧更新。
-    if (G.dist < 7000) drawModel(MID_DISH, r.x, r.y, r.dish, 210);
+    drawModel(MID_DISH, r.x, r.y, r.dish, 210);
   }
 
   function drawShells() {
@@ -783,13 +783,6 @@
     drawVPolys(fire ? V_CROSS1 : V_CROSS, CX, CY - 1, 0.115, -0.115);
   }
 
-  // 受阻提示：4 点折线 "×"（代替原来 ~40 点的 BLOCKED 矢量字标签）。
-  function drawBlockedMark() {
-    var y = 112;
-    ln(CX - 6, y - 6, CX + 6, y + 6);
-    ln(CX + 6, y - 6, CX - 6, y + 6);
-  }
-
   // 方向提示：屏幕两侧的折线箭头（目标在左/右），身后时底部一个小菱形。
   // 每帧只画一次、3~5 个点，替代原来 15~22 点的文字标签。
   function drawDirHint() {
@@ -826,7 +819,7 @@
     drawCrosshair();
     if (G.mode === 1) {
       if (G.blockT > 0) {
-        if (flash) drawBlockedMark();
+        if (flash) drawLabel(L_BLOCKED);
       } else if (G.rob.on) {
         if (flash) drawDirHint();
       }
@@ -871,7 +864,7 @@
   }
 
   function startGame() {
-    dlog('BZ start v1.0.9');
+    dlog('BZ start v1.0.10');
     SLOWMODE = false; SLOWCNT = 0; DEGFLIP = 0;   // 新一局重新评估负载
     G.mode = 1; G.t = 0;
     G.px = 0; G.py = -22000; G.pang = 0.22;
@@ -1388,7 +1381,7 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot v1.0.9 scaleInProxy=' + GAME_SCALE);
+  dlog('BZ boot v1.0.10 scaleInProxy=' + GAME_SCALE);
 
   // ============================================================================
   export default {
