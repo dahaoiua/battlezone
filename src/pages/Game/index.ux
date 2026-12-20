@@ -53,6 +53,7 @@
   const FIRE_CD = 0.10;
   const RADAR_RANGE = 24000;
   const VOLCANO_BEAR = 2.356;        // 135 deg on the horizon (original 0x60/256 turn)
+  const MOON_BEAR = 0.0;             // crescent moon world bearing (original MTN0 embedded moon)
   const OBST_MAX_D = 22000;          // far obstacles beyond this are skipped
 
   // 输入映射
@@ -332,6 +333,41 @@
   const L_RANGE = makeLabel('IN RANGE', 80, 121, 1.2, 4.8, true);
   const L_BLOCKED = makeLabel('BLOCKED', 80, 107, 1.4, 5.6, true);
 
+  // ------------------------------------------------------------------ original 2D vectors
+  //  Exact polylines from BZMTNS.MAC (Atari Battlezone 1980), pre-allocated at init.
+  //  Source space: X right, Y up, CNTR=(0,0). drawVPolys maps them onto the 160px canvas.
+  //  MOON: crescent embedded in MTN0 (outer arc + inner craters).
+  const V_MOON = [
+    [496,160,501,148,501,136,493,124,481,112,469,109,457,112,469,103,481,100,493,103,505,112,511,124,511,136,507,148,496,160,483,163,468,159,458,151,453,140,451,127,457,112]
+  ];
+  //  XCROSS / XCROS1: the big sight frame (XCROS1 = "in firing range" variant).
+  const V_CROSS = [
+    [0,-175,0,-75], [-75,-50,-75,-75,75,-75,75,-50],
+    [75,50,75,75,-75,75,-75,50], [0,75,0,175]
+  ];
+  const V_CROSS1 = [
+    [0,-175,0,-75,0,-35], [-35,-35,-75,-75,75,-75,35,-35],
+    [35,35,75,75,-75,75,-35,35], [0,35,0,75,0,175]
+  ];
+  //  RDRING: radar bearing ticks (source rebased so ring centre = (0,0)).
+  const V_RDRING = [
+    [68,0,60,0], [0,-60,0,-68], [-60,0,-68,0],
+    [0,0,-36,52], [0,60,0,68], [36,52,0,0]
+  ];
+  //  TANKS: the little side-view tank used for remaining lives.
+  const V_TANK = [
+    [0,0,-6,6,3,9,6,15,42,6,36,0,0,0],
+    [18,12,39,12,39,9,30,9]
+  ];
+  //  Draw a baked polyline set with source->canvas transform (no allocation).
+  function drawVPolys(polys, ox, oy, sx, sy) {
+    for (var i = 0; i < polys.length; i++) {
+      var p = polys[i];
+      CTX.moveTo(ox + p[0] * sx, oy + p[1] * sy);
+      for (var k = 2; k < p.length; k += 2) CTX.lineTo(ox + p[k] * sx, oy + p[k + 1] * sy);
+    }
+  }
+
   // ------------------------------------------------------------------ game state
   const G = {
     mode: 0,                 // 0 title, 1 play, 2 dying/respawn, 3 game over
@@ -563,6 +599,14 @@
       if (i === 0) CTX.moveTo(sx, y); else CTX.lineTo(sx, y);
     }
 
+    // crescent moon (original MTN0 embedded vector), fixed sky bearing, scrolls with view.
+    var mrel = normAng(MOON_BEAR - G.pang);
+    if (mrel > -0.85 && mrel < 0.85) {
+      var mx = CX + mrel * MTN_RAD * MTN_K + 16;   // moon source x~481 offset -> park right of centre
+      var my = hy - 34;                             // above the ridge
+      drawVPolys(V_MOON, mx - 481 * 0.15, my + 131 * 0.15, 0.15, -0.15);
+    }
+
     // volcano landmark on the horizon + smoke rocks
     var rel = normAng(VOLCANO_BEAR - G.pang);
     if (rel > -0.60 && rel < 0.60) {
@@ -655,31 +699,39 @@
   }
 
   function drawRadar() {
-    var rx = 80, ry = 31;
-    ln(rx - 26, ry, rx + 26, ry);                                  // baseline
-    CTX.moveTo(rx - 15, ry - 17);                                  // V wedge
-    CTX.lineTo(rx, ry - 22);
-    CTX.lineTo(rx + 15, ry - 17);
-    ln(rx, ry - 22, rx, ry - 26);
+    // Original Battlezone radar: circular scope at top-centre with bearing ticks
+    // (RDRING) + rotating sweep + range blip. Ring radius ~13px on 160 canvas.
+    var rx = CX, ry = 20, R = 13;
+    var i, a;
+    // circular bezel (12-segment polyline, closed)
+    for (i = 0; i <= 12; i++) {
+      a = i * PI / 6;
+      var px = rx + Math.cos(a) * R, py = ry - Math.sin(a) * R;
+      if (i === 0) CTX.moveTo(px, py); else CTX.lineTo(px, py);
+    }
+    // centre crosshair mark
+    ln(rx - 2, ry, rx + 2, ry);
+    ln(rx, ry - 2, rx, ry + 2);
+    // sweep line
     var s = G.sweep;
-    ln(rx, ry, rx + Math.sin(s) * 20, ry - Math.cos(s) * 20);      // sweep
+    ln(rx, ry, rx + Math.sin(s) * R, ry - Math.cos(s) * R);
+    // enemy blip, positioned by bearing + distance inside the scope
     if (G.blip > 0 && G.rob.on) {
       var rr = G.dist / RADAR_RANGE;
       if (rr > 1) rr = 1;
-      var bx = rx + Math.sin(G.relBearing) * rr * 21;
-      var by = ry - Math.cos(G.relBearing) * rr * 21;
-      ln(bx - 2, by, bx + 2, by);
-      ln(bx, by - 2, bx, by + 2);
+      var bx = rx + Math.sin(G.relBearing) * rr * (R - 2);
+      var by = ry - Math.cos(G.relBearing) * rr * (R - 2);
+      ln(bx - 1.5, by, bx + 1.5, by);
+      ln(bx, by - 1.5, bx, by + 1.5);
     }
   }
 
   function drawLives() {
+    // Original TANKS vector (side-view tank, source x 0..60 y 0..18) per remaining life.
     var n = G.lives, i, bx;
     for (i = 0; i < n; i++) {
-      bx = 80 + (i - (n - 1) * 0.5) * 10;
-      CTX.moveTo(bx - 3, 143.5);
-      CTX.lineTo(bx, 140.5);
-      CTX.lineTo(bx + 3, 143.5);
+      bx = CX + (i - (n - 1) * 0.5) * 13 - 2;
+      drawVPolys(V_TANK, bx, 147, 0.15, -0.15);
     }
   }
 
@@ -690,18 +742,8 @@
       var err = normAng(Math.atan2(dy, dx) - G.pang);
       if (err > -0.17 && err < 0.17) fire = true;
     }
-    if (fire) {
-      CTX.moveTo(CX, CY - 9);
-      CTX.lineTo(CX + 9, CY);
-      CTX.lineTo(CX, CY + 9);
-      CTX.lineTo(CX - 9, CY);
-      CTX.lineTo(CX, CY - 9);
-    } else {
-      ln(CX - 19, CY, CX - 12, CY);
-      ln(CX + 12, CY, CX + 19, CY);
-      ln(CX, CY - 19, CX, CY - 12);
-      ln(CX, CY + 12, CX, CY + 19);
-    }
+    // Original XCROSS / XCROS1 sight frame (source x±75, y±175), centred on screen.
+    drawVPolys(fire ? V_CROSS1 : V_CROSS, CX, CY - 1, 0.115, -0.115);
   }
 
   function drawHud() {

@@ -3,6 +3,9 @@
 1980 年 Atari 街机《Battlezone》的手表复刻版（蓝河 / BlueOS 应用）。
 游戏逻辑与数学移植自开源汇编仓库 [historicalsource/battlezone](https://github.com/historicalsource/battlezone)
 （`BZONE.MAC` / `BZMTNS.MAC` / `VGUT.MAC`），渲染层用单色线框 Canvas 重写。
+**v1.0.5 起 2D 矢量元素按原版源码精确复刻**：圆形雷达、弯月、大准星（XCROSS/XCROS1）、
+坦克生命图标（TANKS）全部取自 `BZMTNS.MAC` 的原始折线数据；3D 模型保留原版拓扑轮廓
+（美术细节受 BlueOS 点数红线约束做了精简，见 [RENDERING.md](RENDERING.md) §10）。
 
 ## 玩法
 
@@ -33,7 +36,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.0.4`（`versionCode` 6）。
+> 避免游戏中误触退出。当前版本 `1.0.5`（`versionCode` 7）。
 
 ## 源码映射（porting notes）
 

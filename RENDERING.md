@@ -254,3 +254,30 @@ node <blueos-studio-skill>/scripts/blueos-ws.js tap 195 225   # 开始游戏
   `docs/reference/configuration/script.md`（$page.setStopGestureQuit）、
   `docs/api/extend/lifecycle.md`（onBackPress 仅 followHand:disable 时生效）。
 - harness 已验证：`keepScreenOn true called: true`、`setStopGestureQuit(1): true`。
+
+---
+
+## 10. 原版 2D 矢量精确复刻（v1.0.5）
+
+用户反馈"画面太简陋、和原版一点都不一样"。根源：早期版本为了防卡死，把原版所有
+标志性 2D 矢量元素都简化掉了。查原版源码 `E:/tmp/bz-src/BZMTNS.MAC` 后按原始折线数据补全。
+
+- **数据来源**：`BZMTNS.MAC` 里 `MTN0`（内嵌弯月）、`XCROSS`/`XCROS1`（大准星/开火态）、
+  `RDRING`（雷达方位刻度）、`TANKS`（侧视坦克生命图标）。VCTR 是相对矢量指令
+  （`CNTR` 归中、`VCTR dx,dy,intensity` 相对画线、intensity=0 为抬笔）；
+  `E:/tmp/parse_vctr.py` 解析成折线。注意 `MTN0..7` 在 `.RADIX 16` 区，
+  `XCROSS/RDRING/TANKS` 在 `.RADIX 10` 区——**别用错进制**。
+- **复刻内容**（`index.ux` 的 `V_MOON/V_CROSS/V_CROSS1/V_RDRING/V_TANK` +
+  `drawVPolys(polys,ox,oy,sx,sy)` 统一坐标变换，全部 init 时预分配、每帧零分配）：
+  - 弯月：固定世界方位 `MOON_BEAR=0`，随视角滚动，画在地平线上方偏右；
+    只保留外弧（原版还有 2 段 crater 细节，因点数预算砍掉，视觉几乎无损）。
+  - 准星：原版 XCROSS 大方框十字，开火时切 XCROS1（带内缩角），缩放 0.115。
+  - 雷达：顶部圆环（12 段）+ 原版式中心十字 + 旋转扫线 + 距离 blip，取代旧 V 楔形。
+  - 生命：原版侧视坦克矢量取代 `^^^`。
+- **点数验证**：harness 实测 maxPath **36**（<44）、每帧 stroke max **8**
+  （10fps×8=**80 次/秒** < 85 红线）。为压次数砍掉了月亮 crater 段（省 12 点）。
+- **3D 模型为何不也"完全照搬"**：原版 `TNKOBJ` 有 47 条线段 + 8 段 `TREADS` 履带，
+  照搬会让单次 path 点数与每帧 stroke 双双爆红线 → 真机冻死。当前 3D 模型保留了
+  原版顶点拓扑与轮廓（金字塔/立方体/坦克/雷达碟/飞碟），只精简内部细节线，
+  是"看起来像"和"跑得动"之间的必要折中。
+- 模拟器截图对比：`E:/tmp/replica_play3.png`（圆雷达+弯月+大准星+坦克生命图标齐全）。
