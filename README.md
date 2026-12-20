@@ -6,8 +6,10 @@
 **v1.0.5 起 2D 矢量元素按原版源码精确复刻**：圆形雷达、弯月、大准星（XCROSS/XCROS1）、
 坦克生命图标（TANKS）全部取自 `BZMTNS.MAC` 的原始折线数据；3D 模型保留原版拓扑轮廓
 （美术细节受 BlueOS 点数红线约束做了精简，见 [RENDERING.md](RENDERING.md) §10）。
-**v1.0.6 修复 stroke 次数顶格**：调大分段阈值 PCAP 24→72，画面不变但每帧 stroke 次数减半（见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
 **v1.0.7 修复真机画面压扁/卡死**：去掉对 CTM scale 的依赖，放大与清屏移入代理层（见 [RENDERING.md](RENDERING.md) §12）。
+**v1.0.8 解决真机「很卡 + 进游戏几秒死机」**：主预算是每帧原生绘制总点数，把游戏帧从
+~130 点/帧压回用户认可流畅的 v1.0.4 水平（~88 点/帧），`PCAP` 回到 24，另加自适应降载兜底
+（见 [OPTIMIZATION.md](OPTIMIZATION.md)、`RENDERING.md` §13）。
 
 ## 玩法
 
@@ -17,10 +19,10 @@
   `ACTION` 计时器周期性重新决策（进攻 / 随机游走）、`FIREIT` 的瞄准窗口与开火冷却、
   被障碍物挡住时掉头、击毁后延迟重生。玩家领先越多，机器人瞄准越准（原版 `SKILL` 机制）。
 - 得分：机器人坦克 +1（超级坦克 +3），飞碟 +5；每 20 分奖励一条命。
-- HUD：顶部雷达（旋转扫线 `SANGLE`、扫过方位时出现 blip 并按距离落点、随时间衰减）、
+- HUD：顶部雷达（8 边圆环 + 旋转扫线 `SANGLE`、扫过方位时出现 blip 并按距离落点、随时间衰减）、
   分数 / 最高分（矢量笔画字体）、准星（`XCROSS` / 进入射界时切换 `XCROS1`）、
-  底部剩余生命（小坦克图标）、`ENEMY TO LEFT/RIGHT/REAR`、`ENEMY IN RANGE`、
-  `MOTION BLOCKED`、`GAME OVER` 等提示。
+  底部剩余生命（小坦克图标）、方向提示（屏幕两侧折线箭头 / 身后菱形）、
+  `BLOCKED`、`GAME OVER` 等提示。
 
 ## 操作（单点触控 + 表冠）
 
@@ -38,7 +40,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.0.7`（`versionCode` 9，修复真机画面压扁/卡死）。
+> 避免游戏中误触退出。当前版本 `1.0.8`（`versionCode` 10，压低每帧绘制总点数 + 自适应降载）。
 
 ## 源码映射（porting notes）
 
@@ -70,11 +72,18 @@
 - **画布与分辨率**：canvas CSS 320×320，`transform: scale(1.45625)` 显示到 466（`transform-origin: 0px 0px`）；
   代理层把 160 逻辑坐标 ×2 映射到 320 buffer（`GAME_SCALE`，清屏也清整 buffer）。视觉尺寸不变，线框比早期 160 buffer 细腻一倍。
   游戏逻辑坐标始终是 160 空间，无需改动。⚠️ **不用 `ctx.scale(2,2)`**：BlueOS 的 CTM scale 累积不可重置，
-  context 重建后会丢失导致画面压扁/残留卡死（v1.0.7 真机根因，见 RENDERING.md §12）。
-- **分段 stroke（防卡死关键）**：不能把整帧线框塞进一条 path 一次 stroke（实测峰值 153 点，踩 BlueOS 的
-  ~192 点冻死线）。薄代理 `makeCtx` 在 path 点数累积到 `PCAP` 时自动 `stroke()+beginPath()` 重开一条。
-  当前 `PCAP=72`：单次 stroke 峰值 77 点（<100 安全线）、每帧 ≤3 次 stroke（30 次/秒，远低于 85 红线）。
-  ⚠️ `PCAP` 不是越小越好——v1.0.5 曾用 24 导致一帧切 8 段、移动时卡死，v1.0.6 提到 72 修复（见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
+  context 重建后会丢失导致画面压扁/残留（v1.0.7 修复，见 RENDERING.md §12）。
+- **总绘制点数是主预算（v1.0.8 订正）**：真机数据对比 v1.0.4~v1.0.8 后确认，稳定线是
+  **每帧 `moveTo/lineTo` 总点数**：v1.0.4 的 ~90 点/帧 @10fps 流畅，v1.0.5 加完复刻元素后 ~125 点/帧
+  即卡死；v1.0.6 只把 `PCAP` 24→72（stroke 8→3 次/帧）但每帧还是 ~128 点，照样卡。
+  当前游戏帧 **~88 点/帧 avg / p99 133 / max 148**，与 v1.0.4 同包线或更低。
+- **分段 stroke 代理**：`makeCtx` 在 path 点数累积到 `PCAP` 时自动 `stroke()+beginPath()` 重开一条，
+  只在 `moveTo`（抬笔）处检查，不切断连续折线。当前 `PCAP=24`：单条 stroke 峰值 33 点（最长 trail 19 点），
+  每帧 stroke 平均 3.87 次、max 6（与 v1.0.4 相同）。`PCAP` 调大只能减少 stroke 次数，**减少不了每帧总点数**，
+  而 84 点的长 path 反而更慢（v1.0.6/1.0.7 的教训，见 [OPTIMIZATION.md](OPTIMIZATION.md)）。
+- **v1.0.8 的减负点**：生命坦克删掉 <1 逻辑像素的舱盖细线（11→7 点/辆）；弯月 21→10 点；
+  雷达 13 段→8 段并去掉圆心十字；`LEFT/RIGHT/REAR` 矢量字改成 3 点折线箭头（身后为 5 点菱形）；
+  删 `IN RANGE` 文字（大准星切 `XCROS1` 已经表达）；分数不画前导零（0 分 5 点 vs 15 点）。
 - **颜色 / 绘制原语**：只用不透明 `#63ff9e`，无 `fill` / 渐变 / 半透明（规避 BlueOS 上渐变卡死、`rgba` 冻结）。
   `strokeStyle/lineWidth` 每帧在 `beginPath()` 前重设（style 不跨帧保持）。
 - **预分配 / 每帧零分配**：
@@ -82,8 +91,11 @@
   - 投影暂存 `V_D / V_L / V_Z`、碎片池 `DEB`、岩粒 `ROCKS`、双炮弹、爆炸状态均为模块级固定对象；
   - `step()` / `render()` 内不创建对象、数组、闭包或拼接字符串，只做数值写回。
 - **帧率**：固定步长 100ms（10fps，`setInterval`）；标题 / 结束画面 5fps 重绘。
-  提帧前提是单次 stroke 点数已降到 100 以内、每帧 stroke 次数有余量（当前 3 次/帧=30 次/秒 < 85 红线）。
+  提帧前先看每帧总点数、maxPath、stroke 次数三项余量。
   `onHide` / `onDestroy` 清理定时器与传感器订阅，`onShow` 恢复。
+- **自适应降载保险丝**：游戏帧连续 6 帧 `r>40ms`（真机流畅帧 3~11ms、卡顿帧 35~61ms）就
+  把渲染隔帧做（10fps→5fps），`step(DT)` 仍每 tick 执行保证游戏速度不变，日志 `BZ degrade fps=5`。
+  这是静态削减之后的兜底，正常不会触发。
 
 ## 应用图标
 

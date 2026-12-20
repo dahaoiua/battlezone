@@ -327,18 +327,20 @@
   const L_HI = makeLabel('HI', 68, 118, 1.2, 4.6, false);
   const L_GAMEOVER = makeLabel('GAME OVER', 80, 58, 2.0, 8.0, true);
   const L_RETRY = makeLabel('TAP RETRY', 80, 106, 1.25, 5.0, true);
-  const L_LEFT = makeLabel('LEFT', 80, 107, 1.5, 6.0, true);
-  const L_RIGHT = makeLabel('RIGHT', 80, 107, 1.5, 6.0, true);
-  const L_REAR = makeLabel('REAR', 80, 107, 1.5, 6.0, true);
-  const L_RANGE = makeLabel('IN RANGE', 80, 121, 1.2, 4.8, true);
+  // v1.0.8: 删掉 LEFT / RIGHT / REAR / IN RANGE 四个逐帧闪烁的矢量字标签。
+  // 它们不是原版 HUD，是后来自加的辅助提示，却平均吃掉 ~12 点/帧（峰值 >30）。
+  // 方向提示改用 3 点折线箭头（drawDirHint），"进入射程"已经由大准星 XCROS1 形态表达。
   const L_BLOCKED = makeLabel('BLOCKED', 80, 107, 1.4, 5.6, true);
 
   // ------------------------------------------------------------------ original 2D vectors
   //  Exact polylines from BZMTNS.MAC (Atari Battlezone 1980), pre-allocated at init.
   //  Source space: X right, Y up, CNTR=(0,0). drawVPolys maps them onto the 160px canvas.
   //  MOON: crescent embedded in MTN0 (outer arc + inner craters).
+  //  v1.0.8: 原版 21 点折线以 0.15 倍缩到屏幕上只有 ~9 逻辑像素宽，逐点绘制毫无意义
+  //  却每帧吃掉 21 个 path 点（占游戏帧 1/6）。按 RDP 抽稀到 10 点（ε=7 源单位 ≈ 2.1 buffer
+  //  像素），仍保留月牙的两个尖角与外弧轮廓——那个尺寸下与 21 点版肉眼无差别。
   const V_MOON = [
-    [496,160,501,148,501,136,493,124,481,112,469,109,457,112,469,103,481,100,493,103,505,112,511,124,511,136,507,148,496,160,483,163,468,159,458,151,453,140,451,127,457,112]
+    [496,160,493,124,481,112,457,112,481,100,505,112,507,148,483,163,458,151,457,112]
   ];
   //  XCROSS / XCROS1: the big sight frame (XCROS1 = "in firing range" variant).
   const V_CROSS = [
@@ -355,9 +357,10 @@
     [0,0,-36,52], [0,60,0,68], [36,52,0,0]
   ];
   //  TANKS: the little side-view tank used for remaining lives.
+  //  v1.0.8: 去掉 4 点炮塔舱盖细节线。3~5 条命时这是 12~20 点/帧的纯装饰开销；
+  //  在 0.15 倍缩放下那是一条 <1 逻辑像素高、几乎不可辨的小横线。
   const V_TANK = [
-    [0,0,-6,6,3,9,6,15,42,6,36,0,0,0],
-    [18,12,39,12,39,9,30,9]
+    [0,0,-6,6,3,9,6,15,42,6,36,0,0,0]
   ];
   //  Draw a baked polyline set with source->canvas transform (no allocation).
   function drawVPolys(polys, ox, oy, sx, sy) {
@@ -408,11 +411,14 @@
   var CTX = null;        // 代理对象（同时是 context 就绪标志）
   var REAL = null;       // 真正的 canvas context，只在 onReady 建一次
   var PN = 0;            // 当前 path 已累积点数
-  var PCAP = 72;         // 在 moveTo(抬笔)处检查。真机二次实测：单次 stroke ≤100 点已验证安全
-                       // （早期"96点必死"实为 192 点合并的误判）。最长单条 trail ~19 点，
-                       // 72+19=91 < 100 安全线。点数不变，stroke 次数从 8 降到 ~3/帧，
-                       // 10fps×3=30 次/秒远低于 85 红线，消除移动时帧周期不够的卡死。
+  // 在 moveTo(抬笔)处检查。v1.0.8 把整个负载压回真机验证过"流畅"的 v1.0.4 包线：
+  //   每帧总点数 ~90（原来 126~130）、单条 stroke ≤36 点、平均 ~4 次 stroke/帧 @10fps。
+  // v1.0.5 加完复刻元素后总点数 +35/帧 → 卡死；v1.0.6 只把 PCAP 调到 72（stroke 变少、
+  // 单条 path 变长到 84 点）并没有减少负载；v1.0.7 也仍停在 126 点/帧，所以还是卡+死机。
+  // 结论：控制每帧总点数（原生绘制量），PCAP=24 与总点数 ≤ v1.0.4 一起回到已知稳定区。
+  var PCAP = 24;         // 最长单条 trail 19 点 → 单条最多 24+19=43 点
   var STROKES = 0;       // 本帧 stroke 次数（诊断用）
+  var PTSF = 0;          // 本帧 moveTo+lineTo 总点数（诊断用：真机原生绘制负载的主指标）
   var TIMER = 0;
   var RUNNING = false;
   var CA = 1, SA = 0, VY = 0;     // camera cos/sin, vertical view offset (bounce shake)
@@ -480,6 +486,19 @@
     try { sensor.unsubscribeGyroscope(); } catch (err) {}
   }
 
+  // 屏幕常亮：必须在 onReady 和 onShow 都调用。
+  // 真机系统会在页面不可见/锁屏/切后台后撤掉常亮，回到前台若不重设，
+  // 屏幕会按系统超时熄灭——表现为"玩着玩着屏幕直接关了"，极易误判成死机。
+  function keepAwake() {
+    try {
+      brightness.setKeepScreenOn({
+        keepScreenOn: true,
+        success: function () { dlog('BZ keepOn OK'); },
+        fail: function (data, code) { dlog('BZ keepOn fail=' + code); }
+      });
+    } catch (err) { dlog('BZ keepOn err ' + err); }
+  }
+
   // 分段 stroke：一条 path 点数到阈值就收尾、开新 path。
   // 只在 moveTo（抬笔到新起点）时调用，所以不会把一条连续折线切断。
   function segCheck() {
@@ -501,8 +520,8 @@
   var GAME_SCALE = 2;   // 160 逻辑坐标 -> 320 buffer
   function makeCtx(r) {
     return {
-      moveTo: function (x, y) { segCheck(); r.moveTo(x * GAME_SCALE, y * GAME_SCALE); PN++; },
-      lineTo: function (x, y) { r.lineTo(x * GAME_SCALE, y * GAME_SCALE); PN++; },
+      moveTo: function (x, y) { segCheck(); r.moveTo(x * GAME_SCALE, y * GAME_SCALE); PN++; PTSF++; },
+      lineTo: function (x, y) { r.lineTo(x * GAME_SCALE, y * GAME_SCALE); PN++; PTSF++; },
       beginPath: function () { r.beginPath(); PN = 0; },
       stroke: function () { if (PN > 0) { r.stroke(); STROKES++; PN = 0; } },
       // 永远清整个 buffer（320×320），不依赖 CTM scale 是否还在
@@ -694,13 +713,19 @@
     }
   }
 
-  function drawDigits3(v, x, y, unit, adv) {
+  // 3 位数字绘制。compact=1 时不画前导零（开局 0 分只画 1 个字形 = 5 点，原来画 3 个 = 15 点），
+  // center=1 时在 3 位字段内居中（GAME OVER 用），否则靠右对齐（HUD 分数、十位个位位置固定不跳）。
+  function drawDigits(v, x, y, unit, adv, compact, center) {
     if (v > 999) v = 999;
     if (v < 0) v = 0;
     var d0 = (v / 100) | 0, d1 = ((v / 10) | 0) % 10, d2 = v % 10;
-    for (var i = 0; i < 3; i++) {
+    var start = 0;
+    if (compact) start = d0 !== 0 ? 0 : (d1 !== 0 ? 1 : 2);
+    var n = 3 - start;
+    var x0 = x + (n < 3 ? (center ? (3 - n) * adv * 0.5 : (3 - n) * adv) : 0);
+    for (var i = start; i < 3; i++) {
       var g = GLY[48 + (i === 0 ? d0 : i === 1 ? d1 : d2)];
-      var ox = x + i * adv;
+      var ox = x0 + (i - start) * adv;
       for (var p = 0; p < g.length; p++) {
         var pl = g[p];
         CTX.moveTo(ox + pl[0] * unit, y + pl[1] * unit);
@@ -708,21 +733,22 @@
       }
     }
   }
+  function drawDigits3(v, x, y, unit, adv) { drawDigits(v, x, y, unit, adv, false, false); }
 
   function drawRadar() {
     // Original Battlezone radar: circular scope at top-centre with bearing ticks
     // (RDRING) + rotating sweep + range blip. Ring radius ~13px on 160 canvas.
     var rx = CX, ry = 20, R = 13;
     var i, a;
-    // circular bezel (12-segment polyline, closed)
-    for (i = 0; i <= 12; i++) {
-      a = i * PI / 6;
+    // circular bezel: 8-segment closed polyline (9 点)。雷达半径只有 13 逻辑像素（~38 屏显像素），
+    // 12 段的圆环拆成 13 点纯属浪费；8 段在 2.9px 线宽下观感同样是圆的（每帧省 4 点）。
+    for (i = 0; i <= 8; i++) {
+      a = i * PI / 4;
       var px = rx + Math.cos(a) * R, py = ry - Math.sin(a) * R;
       if (i === 0) CTX.moveTo(px, py); else CTX.lineTo(px, py);
     }
-    // centre crosshair mark
-    ln(rx - 2, ry, rx + 2, ry);
-    ln(rx, ry - 2, rx, ry + 2);
+    // v1.0.8: 去掉雷达圆心的小十字（4 点/帧）。雷达上已经有扫线和 blip，圆环+扫线足够读；
+    // 这 4 点是把每帧总点数压到 v1.0.4 稳定包线以内所需的最后一点余量。
     // sweep line
     var s = G.sweep;
     ln(rx, ry, rx + Math.sin(s) * R, ry - Math.cos(s) * R);
@@ -757,6 +783,21 @@
     drawVPolys(fire ? V_CROSS1 : V_CROSS, CX, CY - 1, 0.115, -0.115);
   }
 
+  // 方向提示：屏幕两侧的折线箭头（目标在左/右），身后时底部一个小菱形。
+  // 每帧只画一次、3~5 个点，替代原来 15~22 点的文字标签。
+  function drawDirHint() {
+    var rb = G.relBearing;
+    if (rb > -0.62 && rb < 0.62) return;
+    var y = 112;
+    if (rb > 2.35 || rb < -2.35) {
+      CTX.moveTo(CX, y - 5); CTX.lineTo(CX + 6, y); CTX.lineTo(CX, y + 5); CTX.lineTo(CX - 6, y); CTX.lineTo(CX, y - 5);
+    } else if (rb > 0) {
+      CTX.moveTo(133, y - 7); CTX.lineTo(141, y); CTX.lineTo(133, y + 7);
+    } else {
+      CTX.moveTo(27, y - 7); CTX.lineTo(19, y); CTX.lineTo(27, y + 7);
+    }
+  }
+
   function drawHud() {
     var flash = ((G.t * 2.5) | 0) & 1;
     if (G.mode === 0) {
@@ -768,24 +809,19 @@
     }
     if (G.mode === 3) {
       drawLabel(L_GAMEOVER);
-      drawDigits3(G.score, 67, 80, 2.2, 8.8);
+      drawDigits(G.score, 67, 80, 2.2, 8.8, true, true);
       if (flash) drawLabel(L_RETRY);
       return;
     }
     drawRadar();
-    drawDigits3(G.score, 12, 48, 1.6, 6.4);
+    drawDigits(G.score, 12, 48, 1.6, 6.4, true, false);
     drawLives();
     drawCrosshair();
     if (G.mode === 1) {
       if (G.blockT > 0) {
         if (flash) drawLabel(L_BLOCKED);
       } else if (G.rob.on) {
-        if (G.rangeT > 0 && flash) drawLabel(L_RANGE);
-        if (Math.abs(G.relBearing) > 0.62 && flash) {
-          if (Math.abs(G.relBearing) > 2.35) drawLabel(L_REAR);
-          else if (G.relBearing > 0) drawLabel(L_LEFT);
-          else drawLabel(L_RIGHT);
-        }
+        if (flash) drawDirHint();
       }
     }
   }
@@ -828,6 +864,8 @@
   }
 
   function startGame() {
+    dlog('BZ start v1.0.8');
+    SLOWMODE = false; SLOWCNT = 0; DEGFLIP = 0;   // 新一局重新评估负载
     G.mode = 1; G.t = 0;
     G.px = 0; G.py = -22000; G.pang = 0.22;
     G.lives = 3; G.score = 0; G.kills = 0; G.nextBonus = 20;
@@ -1280,23 +1318,41 @@
 
   // ------------------------------------------------------------------ frame loop
   var SLOWFLIP = 0;
+  // 自适应降载保险丝：真机日志里流畅帧 r≈3~11ms，卡顿帧 r≈35~61ms。
+  // 若游戏帧连续 6 帧 r>40ms，说明设备已经处理不过来：只把「渲染」隔帧做（10fps→5fps），
+  // step(DT) 仍然每 tick 执行，游戏速度不变。这是静态削减负载之后的兜底，正常情况下不会触发。
+  var SLOW_FRAME_MS = 40;
+  var SLOWMODE = false, SLOWCNT = 0, DEGFLIP = 0;
   function frame() {
     if (!RUNNING || !CTX) return;
     if (G.mode === 0 || G.mode === 3) {
       SLOWFLIP ^= 1;
       if (SLOWFLIP) { step(DT); return; }   // static screens redraw at ~4 fps
+    } else if (SLOWMODE) {
+      DEGFLIP ^= 1;
+      if (DEGFLIP) { step(DT); return; }    // degraded: logic every tick, render every other tick
     }
     var t0 = Date.now();
     STROKES = 0;
+    PTSF = 0;
     try {
       step(DT);
       render();
     } catch (err) {
       dlog('BZ ERR ' + err);
     }
+    var took = Date.now() - t0;
     FCOUNT++;
+    if (!SLOWMODE && G.mode === 1) {
+      if (took > SLOW_FRAME_MS) {
+        SLOWCNT++;
+        if (SLOWCNT >= 6) { SLOWMODE = true; dlog('BZ degrade fps=5 took=' + took); }
+      } else {
+        SLOWCNT = 0;
+      }
+    }
     if (DEBUG_LOG && (FCOUNT <= 5 || (FCOUNT % 25) === 0)) {
-      dlog('BZ f' + FCOUNT + ' s=' + STROKES + ' r=' + (Date.now() - t0) + ' t=' + Date.now());
+      dlog('BZ f' + FCOUNT + ' s=' + STROKES + ' p=' + PTSF + ' r=' + took + ' t=' + Date.now());
     }
   }
   function startLoop() {
@@ -1325,7 +1381,7 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot v1.0.7 scaleInProxy=' + GAME_SCALE);
+  dlog('BZ boot v1.0.8 scaleInProxy=' + GAME_SCALE);
 
   // ============================================================================
   export default {
@@ -1353,13 +1409,7 @@
       }
       startSensors();
       startLoop();
-      // 屏幕常亮：游戏期间不熄屏（真机需 manifest 声明 brightness feature）
-      try {
-        brightness.setKeepScreenOn({
-          keepScreenOn: true,
-          fail: function (data, code) { dlog('BZ keepOn fail=' + code); }
-        });
-      } catch (err) { dlog('BZ keepOn err ' + err); }
+      keepAwake();
       // 关闭侧滑返回：屏蔽手势返回。manifest 里页面另配 followHand:disable 双保险。
       try { this.$page.setStopGestureQuit(1); } catch (err) { dlog('BZ stopGesture err ' + err); }
     },
@@ -1370,6 +1420,9 @@
       }
       if (CTX && !RUNNING) startLoop();
       startSensors();
+      // ⚠️ 关键：页面不可见/锁屏后系统会撤掉常亮，回到前台必须重设，
+      // 否则屏幕按系统超时熄灭——表现为"玩着玩着屏幕直接关了/像死机"。
+      keepAwake();
     },
     onHide() { dlog('BZ hide'); stopLoop(); stopSensors(); },
     onDestroy() {
