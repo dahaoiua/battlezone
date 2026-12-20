@@ -22,6 +22,9 @@
 **v1.2.0 回退到 v1.0.4 的渲染基线（唯一被用户确认「不卡」的版本）**：v1.1.1 真机测试仍然「画面一有坦克就卡」并卡死（真机日志 00:29:29 在 f75 后彻底中断，无 JS 异常）。
 已将 `src/pages/Game/index.ux` 完整恢复为 commit `463c150`（v1.0.4）的代码：旧版 V 楔雷达、4 tick 准星（进射程菱形）、^ 形生命、无月亮、CTM scale(2,2) + lineWidth=1、PCAP=24、10fps，无 DOM HUD / 无降载逻辑。
 仅加版本标记：manifest `1.2.0/15`，日志 `BZ boot v1.2.0 render=104`、`BZ start v1.2.0`。见 OPTIMIZATION.md §9。
+**v1.2.1 按官方文档做不降画面的微优化**：关闭逐帧/事件日志（只留 boot/start/ERR，日志量 -97%）；加速度计
+`interval:'game'`(50Hz)→`'ui'`(≈60ms，文档标准档位)；陀螺仪不再传文档没有的 interval；删 `.page/.game` 冗余
+`background-color` 与无用 HUD 图片资源；关日志时不调 `Date.now()`。画面/点数与 v1.2.0 完全一致（见 OPTIMIZATION.md §10）。
 
 ## 玩法
 
@@ -52,7 +55,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.2.0`（`versionCode` 15，渲染=已确认不卡的 v1.0.4 原版）。
+> 避免游戏中误触退出。当前版本 `1.2.1`（`versionCode` 16，渲染=v1.0.4 原版 + 官方文档建议的非视觉微优化）。
 
 ## 源码映射（porting notes）
 
