@@ -857,8 +857,7 @@
   }
 
   function startGame() {
-    dlog('BZ start v1.1.0');
-    SLOWMODE = false; SLOWCNT = 0; FASTCNT = 0; DEGTICK = 0;   // 新一局重新评估负载
+    dlog('BZ start v1.1.1');
     G.mode = 1; G.t = 0;
     G.px = 0; G.py = -22000; G.pang = 0.22;
     G.lives = 3; G.score = 0; G.kills = 0; G.nextBonus = 20;
@@ -1349,21 +1348,17 @@
 
   // ------------------------------------------------------------------ frame loop
   var SLOWFLIP = 0;
-  // 自适应降载保险丝（v1.1.0 按 15fps 重调）：一帧预算 67ms，r 到 40~55ms 仍来得及 15fps，不算慢。
-  // 只有连续 6 帧 r>55ms（真处理不过来）才跳到 10fps 档：每 3 tick 跳 1 次渲染，
-  // step(DT) 仍然每 tick 执行，游戏速度不变。恢复：连续 90 个渲染帧 r<25ms（约 9 秒）→ 回 15fps。
-  // 注：v1.0.8 的旧阈值是 40ms → 若真机 r 在 40~55ms 之间会被误降载到 5fps，反而显得更卡。
-  var SLOW_FRAME_MS = 55;
-  var SLOWMODE = false, SLOWCNT = 0, FASTCNT = 0, DEGTICK = 0;
+  // ⚠️ v1.1.1：删除自适应降载（原 SLOWMODE / SLOW_FRAME_MS / FASTCNT / DEGTICK）。
+  // v1.1.0 真机日志证明它会坏事：普通游戏帧 r=24~38ms，坦克帧 r=46~48ms，fps 仍 14~15；
+  // 但一次击杀爆炸帧 took=75ms 触发 `BZ degrade fps=10`，而恢复要求连续 90 帧 r<25ms——
+  // 基线 r 本来就有 28~38ms，永远达不到 → 一旦出过坦克就永久锁在 10fps，体感「非常卡」。
+  // 现在删掉降载：始终按 15fps 跑，偶发慢帧只丢那一拍，不再永久降级。
   function frame() {
     if (!RUNNING || !CTX) return;
     if (G.mode === 0 || G.mode === 3) {
       SLOWFLIP++;
       if (SLOWFLIP < 3) { step(DT); return; }   // 标题/结束画面每 3 tick 画一次 ≈ 5fps（67ms×3=201ms）
       SLOWFLIP = 0;
-    } else if (SLOWMODE) {
-      DEGTICK++;
-      if (DEGTICK % 3 === 1) { step(DT); return; }   // 降载档：每 3 tick 跳 1 次渲染 → 约 10fps
     }
     var t0 = Date.now();
     STROKES = 0;
@@ -1377,21 +1372,6 @@
     }
     var took = Date.now() - t0;
     FCOUNT++;
-    if (G.mode === 1) {
-      if (!SLOWMODE) {
-        if (took > SLOW_FRAME_MS) {
-          SLOWCNT++;
-          if (SLOWCNT >= 6) { SLOWMODE = true; FASTCNT = 0; dlog('BZ degrade fps=10 took=' + took); }
-        } else {
-          SLOWCNT = 0;
-        }
-      } else if (took < 25) {
-        FASTCNT++;
-        if (FASTCNT >= 90) { SLOWMODE = false; SLOWCNT = 0; FASTCNT = 0; dlog('BZ recover fps=15'); }
-      } else {
-        FASTCNT = 0;
-      }
-    }
     if (DEBUG_LOG && (FCOUNT <= 5 || (FCOUNT % 25) === 0)) {
       dlog('BZ f' + FCOUNT + ' s=' + STROKES + ' p=' + PTSF + ' r=' + took + ' t=' + Date.now());
     }
@@ -1422,7 +1402,7 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot v1.1.0 scaleInProxy=' + GAME_SCALE);
+  dlog('BZ boot v1.1.1 scaleInProxy=' + GAME_SCALE);
 
   // ============================================================================
   export default {

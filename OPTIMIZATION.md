@@ -160,3 +160,23 @@ if (!SLOWMODE && G.mode === 1) {
   临时强制 fire 测试（已撤）确认 `cross=1` 时切换 XCROS1 图正常；雷达/分数/山脉/箭头正常。
   截图：`screenshots/watch-square_v1.1.0_play.png`、`watch-square_v1.1.0_lock.png`。
 - 产物：`dist/keep/battlezone-1.1.0-watch-square-debug.rpk`。
+
+## 8. v1.1.1：真机日志找到元凶——v1.0.8 起的「自适应降载」在坦克战后把游戏永久锁在 10fps
+
+2026-12-21 00:21 用 `blueos-device.js log --seconds 240 --filter ...`（自然结束，不杀进程）抓到用户真机复现 v1.1.0 的日志：
+`E:/tmp/bz-lab/user_repro.log`。关键行（时间均 00:21）：
+- `30.078 BZ boot v1.1.0` → `30.961 BZ start v1.1.0`；
+- 无坦克游戏帧：f25 `p=60 r=33`、f100 `p=51 r=28`、f125 `p=61 r=36`、f225 `p=46 r=24`、f250 `p=57 r=38` → **r=24~38ms**；
+- 坦克在画面：f150 `p=87 r=48`、f175 `p=87 r=46`、f300 `p=95 r=48` → **r=46~48ms**；
+- 时间戳 fps：f125 39.111 → f150 40.883 → f175 42.527 → f225 45.838 → f250 47.538 → f300 50.974
+  ⇒ 25 帧约 1.64~1.77s = **14.1~15.2fps（坦克在场时也没掉出 ~14fps）**；
+- `51.900 BZ kill score=1` → **`52.525 BZ degrade fps=10 took=75`**：击杀爆炸那一帧 took=75ms>55 连续 6 帧 → 降载；
+- 降载后 f300 50.974→f350 55.210 = 4.236s/50 帧 = 11.8fps；`r=31, p=59`（已是无坦克轻帧）；
+- 恢复要求连续 90 个渲染帧 `r<25ms`，而基线 r=28~38ms 永远达不到 → **一旦碰过坦克/爆炸降载就永久 10fps**。
+- 另外 DOM 图像切换日志：`BZ cross=1` 后 0.26~0.28s 出现 `Image apploop: paint new img:hud_cross1.png` + `RenderOpManager op`——有开销但日志 fps 未掉。
+
+**结论**：「画面有坦克非常卡」的直接原因是首次坦克战触发降载后锁死 10fps（不是坦克绘制本身慢到 15fps 都跑不了）。
+**v1.1.1 修复**：删除整个自适应降载（`SLOWMODE/SLOW_FRAME_MS/FASTCNT/DEGTICK`、`BZ degrade/recover` 日志），
+`frame()` 永远按 `TICK_MS=67` 渲染（标题/结束每 3 tick 画一次）。其余与 v1.1.0 相同（DOM HUD、坦克原模型、点数 avg 59.1/p99 85/max 94）。
+版本 1.1.1 / versionCode 14；产物 `dist/keep/battlezone-1.1.1-watch-square-debug.rpk`（120706B）；模拟器 boot v1.1.1 正常、无 ERR。
+**教训**：降载保险丝若恢复阈值高于正常基线，就等于永久降级；没有真机 r 数据不要瞎设阈值。这次真机日志是决定性的。

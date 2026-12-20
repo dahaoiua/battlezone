@@ -17,6 +17,8 @@
 场景 + 雷达 + 分数 → 每帧点数 87.7→59.1（-33%）、14.9fps 下每秒点数与原 10fps 基本持平；
 坦克模型**不再精简**（原 19 边/24 点保留）、`XCROS1` 进射界图标照旧切换。降载保险丝改为 r>55ms 才降到 ~10fps，
 连续 90 个快帧后自动恢复 15fps（见 OPTIMIZATION.md §7）。
+**v1.1.1 修复「有坦克非常卡」**：真机日志证明 v1.0.8 起加的自适应降载在坦克战（击杀爆炸帧 took=75ms）触发后，
+恢复阈值低于正常基线 → 永久锁在 10fps。已整段删除降载逻辑；坦克帧真机 r≈46~48ms、fps 14~15（见 OPTIMIZATION.md §8）。
 
 ## 玩法
 
@@ -47,7 +49,7 @@
 >
 > 其他系统行为：**屏幕常亮**（`brightness.setKeepScreenOn`，已声明 `blueos.hardware.display.brightness`）；
 > **侧滑返回已关闭**（manifest 页面 `followHand:disable` + `this.$page.setStopGestureQuit(1)`），
-> 避免游戏中误触退出。当前版本 `1.1.0`（`versionCode` 13，15fps + DOM HUD 层）。
+> 避免游戏中误触退出。当前版本 `1.1.1`（`versionCode` 14，15fps + DOM HUD 层，已删除误降载）。
 
 ## 源码映射（porting notes）
 
