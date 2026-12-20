@@ -1,8 +1,8 @@
 {
   "package": "com.Kyrin.battlezone",
   "name": "battlezone",
-  "versionName": "1.2.0",
-  "versionCode": 15,
+  "versionName": "1.2.1",
+  "versionCode": 16,
   "icon": "/assets/images/logo.png",
   "features": [
     {

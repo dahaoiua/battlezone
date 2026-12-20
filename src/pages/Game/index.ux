@@ -40,7 +40,9 @@
   const TICK_MS = 100;               // 10 fps (分段 stroke 后每帧 ≤5 次，50 次/秒 < 85 红线)
   const DT = TICK_MS / 1000;
   const COL = '#63ff9e';             // phosphor green, opaque only
-  const DEBUG_LOG = true;            // TEMP: device diagnostics (set false for release)
+  // 官方《避免高耗性能操作》：「精简打印日志」——高频日志增加运行时内存开销。
+  // v1.2.1：发行默认关闭逐帧/事件日志（只保留 boot/start/ERR 三处 console.log）。
+  const DEBUG_LOG = false;
 
   // ------------------------------------------------------------------ constants
   const TURN_RATE = 1.85;            // player yaw rate (rad/s)
@@ -395,14 +397,16 @@
   //  加速度计 game 模式（interval:'game' ≈20ms）做倾斜转向：以佩戴静止时的 x 轴读数为
   //  零位，左右倾斜量 → 转向。陀螺仪 z 角速度（文档无 interval，≈200ms）作为后备，
   //  直接积分成转向。两者都写 TILT_TURN，step 里消费。
-  //  注：回调参数是系统给的 {x,y,z}，无法避免这次小分配；但频率 20ms/次且与帧循环解耦，
-  //  不在 render()/step() 内，不违反"每帧零分配"的核心约束。
+  //  注：回调参数是系统给的 {x,y,z} 无法避免小分配，且 callback 与帧循环跑在同一 JS 线程。
+  //  v1.2.1 按官方 sensor 文档把加速度计 interval 从 'game'(≈20ms/50Hz) 调到 'ui'(≈60ms/17Hz)：
+  //  本游戏渲染节拍是 10fps(100ms)，50Hz 回调是浪费的 3 倍主线程唤醒；'ui' 的 60ms
+  //  仍比帧间隔细，倾斜转向手感不变。画面/逻辑不变。
   function startSensors() {
     if (SENSOR_ON) return;
     SENSOR_ON = true;
     try {
       sensor.subscribeAccelerometer({
-        interval: 'game',
+        interval: 'ui',
         callback: function (ret) {
           if (!ret) return;
           var ax = ret.x || 0;
@@ -418,8 +422,7 @@
     } catch (err) { dlog('BZ acc err ' + err); }
     try {
       sensor.subscribeGyroscope({
-        // 陀螺仪文档无 interval 参数；传 'game' 若被忽略也无损
-        interval: 'game',
+        // 官方文档：陀螺仪无 interval 参数，传了也会被忽略；v1.2.1 不再传
         callback: function (ret) {
           if (!ret) return;
           var z = ret.z || 0;
@@ -774,7 +777,7 @@
   }
 
   function startGame() {
-    dlog('BZ start v1.2.0');
+    console.log('BZ start v1.2.1');
     G.mode = 1; G.t = 0;
     G.px = 0; G.py = -22000; G.pang = 0.22;
     G.lives = 3; G.score = 0; G.kills = 0; G.nextBonus = 20;
@@ -1233,13 +1236,13 @@
       SLOWFLIP ^= 1;
       if (SLOWFLIP) { step(DT); return; }   // static screens redraw at ~4 fps
     }
-    var t0 = Date.now();
+    var t0 = DEBUG_LOG ? Date.now() : 0;   // 关日志时连 Date.now() 都不调
     STROKES = 0;
     try {
       step(DT);
       render();
     } catch (err) {
-      dlog('BZ ERR ' + err);
+      console.log('BZ ERR ' + err);
     }
     FCOUNT++;
     if (DEBUG_LOG && (FCOUNT <= 5 || (FCOUNT % 25) === 0)) {
@@ -1272,7 +1275,7 @@
     else if (G.mode !== 2) onTap();
   }
 
-  dlog('BZ boot v1.2.0 render=104');
+  console.log('BZ boot v1.2.1 render=104 dbg=off');
 
   // ============================================================================
   export default {
@@ -1391,7 +1394,6 @@
     width: 466px;
     height: 466px;
     position: relative;
-    background-color: #000000;
   }
   .game {
     position: absolute;
@@ -1399,7 +1401,6 @@
     top: 0px;
     width: 320px;
     height: 320px;
-    background-color: #000000;
     transform: scale(1.45625);
     transform-origin: 0px 0px;
   }

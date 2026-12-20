@@ -195,3 +195,25 @@ if (!SLOWMODE && G.mode === 1) {
   模拟器 build watch-square debug 1.2.0 成功（113421B），reload 后 `BZ boot v1.2.0 render=104`、`BZ start v1.2.0`、标题/开局旧 HUD 截图正常、无 ERR。
   产物 `dist/keep/battlezone-1.2.0-watch-square-debug.rpk`；截图 `screenshots/watch-square_v1.2.0_play.png`。
 - **待用户真机验证 v1.2.0**：若回到 1.0.4 仍卡，就不是应用代码差异的问题（要考虑设备/系统/蓝牙日志/其他应用等）；若流畅，则后续任何可视化优化都要以 v1.0.4 为基线逐项真机验证。
+
+## 10. v1.2.1：按官方开发文档做「不降画面」的优化（v1.2.0 基准）
+
+用户：「还是有点卡，基本上确定是性能原因了，查看开发文档，看看有没有办法优化，不能降低画面」。
+查阅离线官方文档（`blueos-dev/docs/reference/perf-guide/*`、`api/system/sensor.md`、`api/system/console.md`）后可落地到本项目的条目：
+
+| 文档条目（出处） | 官方说法 | v1.2.1 落地（不改画面/玩法） |
+| --- | --- | --- |
+| 避免高耗性能操作→**精简打印日志**（perf-dangerous） | 高频/冗余日志会增加运行时内存开销 | `DEBUG_LOG=false`；只保留 boot/start/ERR 三条 console.log。离线 harness 日志行 446→12（-97%）。关日志时 `frame()` 不再调 `Date.now()` 计时 |
+| 传感器→**加速度计 interval**（api/system/sensor.md） | `game`≈20ms/次、`ui`≈60ms/次、`normal`≈200ms/次 | 加速度计 `interval:'game'`(50Hz) → **`'ui'`(≈60ms/17Hz)**。游戏帧 10fps=100ms 一帧，50Hz 回调是多余的 3 倍主线程唤醒；60ms 仍细于帧间隔，倾斜转向手感不变 |
+| 传感器→**陀螺仪无 interval 参数**（api/system/sensor.md） | subscribeGyroscope 仅 callback/fail | 删掉传给陀螺仪的 `interval:'game'`（文档说会被忽略，不再传） |
+| 帧率优化指引→**避免冗余背景声明**（perf-frame-rate） | 黑色是默认背景，不需要再写 background-color；父容器有背景色就不用给子组件重复设 | 删除 `.page` 与 `.game` 的 `background-color:#000000`（默认黑；截图确认画面/背景不变） |
+| 帧率优化指引→给 div 宽高 / 使用图片原始尺寸；perf-src→删除冗余图片 | 资源尺寸匹配、删冗余图片 | 删除已不用的 `hud_cross*.png`/`hud_life.png` 与 `scripts/make_hud_assets.py`（v1.2.0 已无 DOM HUD，这些资源仍会被打包）；div/canvas 宽高本就显式写死 |
+| 响应式数据优化→消除冗余响应式数据（perf-data） | 非响应式数据用普通变量，不要放 data | `data:{}` 原本就为空，游戏状态全在模块级普通变量——已符合 |
+| 运行时性能→避免 CSS ID 选择器 / 组件层级精简（perf-runtime） | CSS 用 class；减少嵌套 | 样式只用 `.page/.game` class（id 仅用于 `$element` 取节点）；模板只有 `page > canvas` 两层——已符合 |
+| 退出页面释放监听（perf-subscription） | onDestroy 清 timer / 退订 | `onHide/onDestroy` 已 clearInterval + unsubscribe——已符合 |
+
+**结果**：v1.2.1 的画布内容/坐标/点数与 v1.0.4/v1.2.0 **完全一致**（离线 bench：TITLE avg 123；PLAY avg 89.8 / p99 152 / max 160 / stroke 3.90 / maxPath 33，v120 与 v121 逐项相同）。
+只去掉了主线程上的非渲染负担（日志、50Hz 传感器回调、多余 Date.now、冗余背景与无用资源）。
+**模拟器**：build watch-square debug 1.2.1 成功；reload 后 `BZ boot v1.2.1 render=104 dbg=off`、tap 后 `BZ start v1.2.1`，旧 HUD 截图正常、无 ERR；逐帧日志已不再输出。
+**真机未验证**：产物 `dist/keep/battlezone-1.2.1-watch-square-debug.rpk`；截图 `screenshots/watch-square_v1.2.1_play.png`。
+**文档并没有能直接让 canvas 快一倍的 API**（无 requestAnimationFrame/drawImage/离屏/worker 可用，文档里能优化的条目就是上面这些）；若 v1.2.1 仍不够，下一步只能从 v1.2.0 真机日志的 r 值看瓶颈是在 native 绘制还是 JS 逻辑，再定针对性的算法优化。
