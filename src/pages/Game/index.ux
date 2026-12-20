@@ -1,0 +1,1405 @@
+<script>
+  import sensor from '@blueos.hardware.sensor.sensor'
+  import brightness from '@blueos.hardware.display.brightness'
+
+  // ============================================================================
+  //  BATTLEZONE for BlueOS watch  (160x160 low-res canvas, CSS-upscaled)
+  //
+  //  Core gameplay + math ported from Atari Battlezone (1980) source:
+  //    historicalsource/battlezone : BZONE.MAC, BZMTNS.MAC, VGUT.MAC
+  //  - world: 16-bit signed toroidal field [-32768,32768), wrap-around
+  //  - camera: translate + yaw transform, perspective divide (focal 0.865*W)
+  //  - clipping: per-segment Sutherland-Hodgman clip at NEAR plane
+  //  - obstacles: the 21-entry PTBLX1/PTBLY1 table (ROCK1/ROCK2/PYRTBL/CUBTBL)
+  //  - terrain: MTN0..MTN7 mountain profiles resampled into a scrolling ridge
+  //             (belt period 3808 units) + volcano on the horizon
+  //  - AI: ROBOT (TRACK arctan goal, ACTION re-decision timer, SKILL accuracy,
+  //        FIREIT aim window), SAUCMV bonus saucer
+  //  - collision: shell vs tank/obstacle/saucer, tank vs obstacle, radius based
+  //  - shells: FIRECT life timer, constant velocity, 1 live shell per side
+  //  - radar: rotating sweep (SANGLE), blip when sweep crosses bearing
+  //
+  //  REAL-DEVICE RENDERING RULES (learned from watch probes):
+  //   - a single path with ~200 points + hundreds of moveTo/lineTo per frame
+  //     froze the watch; keep the frame to ~100 canvas path ops total.
+  //   - one beginPath + ONE stroke() per frame; opaque '#rrggbb' only,
+  //     no gradients / rgba, clearRect for clearing.
+  //   - edges are stored as continuous TRAILS so each trail costs one
+  //     moveTo + N lineTo instead of 2 ops per segment.
+  //   - lite edge lists (hull 19 edges, no separate tread strips, dish 4 edges).
+  //   - fixed 125 ms tick (~8 fps); dt-scaled gameplay.
+  //   - zero allocation per frame: all tables / scratch buffers pre-allocated.
+  // ============================================================================
+
+  // ------------------------------------------------------------------ display
+  const CW = 160, CH = 160, CX = 80, CY = 80;
+  const FOCAL = 138.4;               // 0.865 * CW : ~60 deg horizontal FOV (original 886/1024)
+  const NEAR = 700, FAR = 45000;     // near / far clip (world units)
+  const HALF = 32768, SPAN = 65536;  // field half-size / full wrap
+  const PI = Math.PI, TWO_PI = Math.PI * 2;
+  const TICK_MS = 100;               // 10 fps (分段 stroke 后每帧 ≤5 次，50 次/秒 < 85 红线)
+  const DT = TICK_MS / 1000;
+  const COL = '#63ff9e';             // phosphor green, opaque only
+  const DEBUG_LOG = true;            // TEMP: device diagnostics (set false for release)
+
+  // ------------------------------------------------------------------ constants
+  const TURN_RATE = 1.85;            // player yaw rate (rad/s)
+  const FWD_SPD = 5200, REV_SPD = 2900;
+  const PLAYER_R = 380;              // player hull radius (collision)
+  const ROBOT_TURN = 1.25;           // robot pivot rate
+  const ROBOT_SPD = 3500, ROBOT_SUPER_SPD = 4300;
+  const SHELL_SPD_P = 14500, SHELL_LIFE_P = 0.85;
+  const SHELL_SPD_E = 11200, SHELL_LIFE_E = 1.15;
+  const FIRE_CD = 0.10;
+  const RADAR_RANGE = 24000;
+  const VOLCANO_BEAR = 2.356;        // 135 deg on the horizon (original 0x60/256 turn)
+  const OBST_MAX_D = 22000;          // far obstacles beyond this are skipped
+
+  // 输入映射
+  const CROWN_PUSH = 260;            // 表冠 delta → 推进距离（world unit）；停转即停
+  const TILT_DEAD = 1.2;             // 加速度计倾斜死区（m/s²），滤掉手抖
+  const TILT_FULL = 7.0;             // 倾斜到这个加速度值即满舵
+  const TILT_RATE = 2.2;             // 满舵时的转向角速度（rad/s），与 TURN_RATE 同量级
+  const GYRO_GAIN = 0.55;            // 陀螺仪 z 角速度 → 转向系数的后备增益
+  const GYRO_DEAD = 0.10;            // 陀螺仪角速度死区（rad/s）
+
+  // ------------------------------------------------------------------ helpers
+  function normAng(a) {
+    while (a > PI) a -= TWO_PI;
+    while (a < -PI) a += TWO_PI;
+    return a;
+  }
+  function wrapD(d) {
+    if (d > HALF) d -= SPAN;
+    else if (d < -HALF) d += SPAN;
+    return d;
+  }
+  function wrapPos(v) {
+    if (v >= HALF) v -= SPAN;
+    else if (v < -HALF) v += SPAN;
+    return v;
+  }
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+  // ------------------------------------------------------------------ models
+  //  Vertex coordinates are the original tables x4 (NWORD macro). Edge lists are
+  //  trimmed to the silhouette so a model costs one moveTo + N lineTo per trail.
+  const M_PTS = [], M_TR = [], M_R = [];
+
+  //  greedy edge -> continuous trail decomposition (init time only)
+  function trailsFromEdges(ed) {
+    var m = ed.length / 2, used = new Array(m), out = [], i;
+    for (i = 0; i < m; i++) used[i] = false;
+    for (var s = 0; s < m; s++) {
+      if (used[s]) continue;
+      used[s] = true;
+      var tr = [ed[s * 2], ed[s * 2 + 1]];
+      var grew = true;
+      while (grew) {
+        grew = false;
+        var head = tr[0], tail = tr[tr.length - 1];
+        for (i = 0; i < m; i++) {
+          if (used[i]) continue;
+          var a = ed[i * 2], b = ed[i * 2 + 1];
+          if (a === tail) { tr.push(b); used[i] = true; grew = true; break; }
+          if (b === tail) { tr.push(a); used[i] = true; grew = true; break; }
+          if (b === head) { tr.unshift(a); used[i] = true; grew = true; break; }
+          if (a === head) { tr.unshift(b); used[i] = true; grew = true; break; }
+        }
+      }
+      out.push(tr);
+    }
+    return out;
+  }
+
+  function addModel(pts, ed) {
+    var n = pts.length / 3, r = 0, i, x, y, d;
+    for (i = 0; i < n; i++) {
+      x = pts[i * 3]; y = pts[i * 3 + 1];
+      d = x * x + y * y;
+      if (d > r) r = d;
+    }
+    M_PTS.push(pts); M_TR.push(trailsFromEdges(ed)); M_R.push(Math.sqrt(r));
+  }
+
+  // 0 : small pyramid (PYRTBL + PYROBJ)          8 edges
+  addModel(
+    [-512,-512,-320, -512,512,-320, 512,512,-320, 512,-512,-320, 0,0,320],
+    [0,4, 4,1, 1,0, 0,3, 3,4, 4,2, 2,3]
+  );
+  // 1 : small cube (CUBTBL + CUBOBJ)             12 edges
+  addModel(
+    [-512,-512,-320, -512,512,-320, 512,512,-320, 512,-512,-320,
+     -512,-512,320, -512,512,320, 512,512,320, 512,-512,320],
+    [0,1, 1,2, 2,3, 3,0, 0,4, 4,5, 5,6, 6,7, 7,4]
+  );
+  // 2 : big pyramid (ROCK1, drawn with PYROBJ)   8 edges
+  addModel(
+    [-800,-800,-320, -800,800,-320, 800,800,-320, 800,-800,-320, 0,0,400],
+    [0,4, 4,1, 1,0, 0,3, 3,4, 4,2, 2,3]
+  );
+  // 3 : big cube (ROCK2, drawn with CUBOBJ)      12 edges
+  addModel(
+    [-640,-640,-320, -640,640,-320, 640,640,-320, 640,-640,-320,
+     -640,-640,-40, -640,640,-40, 640,640,-40, 640,-640,-40],
+    [0,1, 1,2, 2,3, 3,0, 0,4, 4,5, 5,6, 6,7, 7,4]
+  );
+  // 4 : shell (SHLTBL, lite 6 edges)
+  addModel(
+    [-40,-40,-48, -40,-40,-8, -40,40,-8, -40,40,-48, 80,0,-28],
+    [4,1, 1,0, 0,3, 3,4, 4,2, 2,3]
+  );
+  // 5 : robot tank hull (TNKTBL, lite 19 edges: lower hull ring + belt line +
+  //     turret top + gun bars).  Inner detail lines of TNKOBJ were dropped and
+  //     the separate TREAD strips are omitted to stay inside the frame budget.
+  addModel(
+    [-736,-512,-320, -736,512,-320, 968,512,-320, 968,-512,-320,
+     -1024,-568,-208, -1024,568,-208, 1248,568,-208, 1248,-568,-208,
+     -680,-344,-120, -680,344,-120, 680,344,-120, 680,-344,-120,
+     -512,-168,48, -512,168,48,
+     -128,-40,-8, -128,40,-8, 128,40,-48, 128,-40,-48,
+     1120,40,-8, 1120,40,-48, 1120,-40,-8, 1120,-40,-48,
+     -512,0,48, -512,0,80],
+    [3,0, 0,4, 4,7, 7,6, 6,2, 2,3,
+     7,11, 11,10, 10,6,
+     12,13,
+     14,20, 20,18, 18,15, 15,14,
+     14,17, 17,16, 16,19, 19,21, 21,17]
+  );
+  // 6 : robot radar dish (RDRTBL, lite 4-edge bowl outline)
+  addModel(
+    [0,-80,80, 80,-160,100, 80,-160,120, 0,-80,140, 0,80,80, 80,160,100, 80,160,120, 0,80,140],
+    [0,1, 1,2, 2,3, 3,0]
+  );
+  // 7 : saucer (SAUTBL, lite 12 edges: outer ring + dome spokes)
+  addModel(
+    [-240,0,-40, -160,160,-40, 0,240,-40, 160,160,-40, 240,0,-40, 160,-160,-40, 0,-240,-40, -160,-160,-40,
+     -960,0,80, -680,680,80, 0,960,80, 680,680,80, 960,0,80, 680,-680,80, 0,-960,80, -680,-680,80,
+     0,0,280],
+    [8,9, 9,10, 10,11, 11,12, 12,13, 13,14, 14,15, 15,8,  9,16, 16,13, 11,16, 16,15]
+  );
+  const MID_PYR = 0, MID_CUBE = 1, MID_BIGPYR = 2, MID_BIGCUBE = 3, MID_SHELL = 4,
+        MID_TANK = 5, MID_DISH = 6, MID_SAUCER = 7;
+
+  // ------------------------------------------------------------------ obstacle field
+  //  21 entries of PTBLX1/PTBLY1 with PTBLO1 (object#, orientation) pairs
+  const OBST = [];
+  const OBST_RAW = [
+    [8192, 8192, 0, 2], [0, 16384, 16, 3], [0, -32768, 32, 2], [16384, -32768, 64, 3],
+    [-32768, -32768, 24, 2], [-32768, 16384, 40, 0], [-32768, 0, 48, 1], [16384, 0, 56, 0],
+    [12288, 20480, 64, 1], [-16384, 6144, 72, 3], [-2304, 17408, 80, 2], [-14336, 16384, 88, 0],
+    [-10240, -29696, 96, 1], [-27648, 3072, 104, 3], [-26624, -6144, 112, 2], [-6144, -7168, 120, 0],
+    [28672, -25600, 128, 1], [30720, -13312, 136, 3], [16384, -19456, 144, 2], [9216, -17408, 152, 0],
+    [11264, -3072, 160, 1]
+  ];
+  const OBST_R = [430, 500, 640, 610];       // shell hit radius per model
+  const OBST_BR = [720, 820, 960, 930];      // tank-block radius per model
+  for (var oi = 0; oi < OBST_RAW.length; oi++) {
+    OBST.push({
+      x: OBST_RAW[oi][0], y: OBST_RAW[oi][1],
+      ang: OBST_RAW[oi][2] * TWO_PI / 256, m: OBST_RAW[oi][3],
+      r: OBST_R[OBST_RAW[oi][3]], br: OBST_BR[OBST_RAW[oi][3]]
+    });
+  }
+
+  // ------------------------------------------------------------------ mountains
+  //  MTN0..MTN7 deltas from BZMTNS.MAC, chained at their real widths
+  //  (448,480,512,512,512,512,512,320) => belt period 3808 units.
+  const MTN_RANGES = [
+    [32,-32,1, -16,-8,0, 80,40,1, 32,0,1, 32,-32,1, -64,32,1, 0,-64,0, 128,64,1, 64,-64,1, 32,0,0, -64,32,1, -32,32,0, 64,-32,1, 64,-16,1, 96,-16,1],
+    [64,48,1, 32,-48,1, -32,48,0, 32,-16,1, 64,32,1, 160,-64,1, -128,32,1, -32,32,1, -64,-32,0, 96,-32,1, 128,0,0, 160,32,1, 0,-32,0],
+    [64,0,1, 0,-32,0, -64,32,1, 64,0,0, 64,32,1, -64,-32,0, 96,-32,1, 32,32,1, -64,32,1, 32,0,1, 32,-32,1, 32,16,1, 32,-16,1, -96,-32,1, 96,32,0, 64,32,1, 64,-32,1, -96,16,0, 32,-16,1, 32,16,1, 0,-48,0, 96,8,1, -64,24,1, 32,16,1, 64,-16,1, -32,-24,1, -32,40,1, 64,-16,0, 32,0,1, 0,-32,0],
+    [64,-32,1, -64,32,0, 128,-32,1, 160,0,0, 96,32,1, 32,-32,1, -32,32,0, 32,32,1, 32,-64,1, 32,0,0, -64,64,1, 32,-32,0, 32,32,1, 32,-32,1, 0,-32,0],
+    [64,32,1, 32,-64,1, 32,0,0, -64,64,1, 32,-32,0, 32,16,1, 96,-48,1, 128,0,0, 160,32,1, 0,-32,0],
+    [64,0,1, 224,-32,1, -32,48,1, -64,-32,1, 96,-16,0, 96,64,1, 64,-40,1, -16,-24,0, 64,96,1, 3,-7,1, 5,5,1, 3,-6,1, 5,8,1, 0,-96,0],
+    [64,-96,1, 96,64,1, 64,-64,1, 64,0,0, -128,64,1, 64,-32,0, 64,32,1, 128,-64,1, -64,32,0, 64,16,1, 32,-48,1, -32,48,0, 96,-48,1],
+    [224,32,1, 64,-32,1, -32,16,0, 64,48,1, 0,-64,0]
+  ];
+  const MTN_OFF = [0, 448, 928, 1440, 1952, 2464, 2976, 3488];
+  const MTN_CYC = 3808;
+  const MTN_RAD = 606.06;       // mountain units per radian (3808 / 2PI)
+  const MTN_K = 0.22836;        // screen px per mountain unit (FOCAL / MTN_RAD)
+
+  //  resample the belt into RIDGE_N heights once; render draws only 13 points
+  const RIDGE_N = 64;
+  const RIDGE = new Array(RIDGE_N);
+  (function initRidge() {
+    var segs = [], k, i, arr, x, y, nx, ny;
+    for (k = 0; k < 8; k++) {
+      x = MTN_OFF[k]; y = 0; arr = MTN_RANGES[k];
+      for (i = 0; i < arr.length; i += 3) {
+        nx = x + arr[i]; ny = y + arr[i + 1];
+        if (arr[i + 2] && nx !== x) segs.push([x, y, nx, ny]);
+        x = nx; y = ny;
+      }
+    }
+    for (i = 0; i < RIDGE_N; i++) {
+      var X = (i + 0.5) * MTN_CYC / RIDGE_N, h = 0;
+      for (k = 0; k < segs.length; k++) {
+        var s = segs[k];
+        var lo = s[0] < s[2] ? s[0] : s[2];
+        var hi = s[0] < s[2] ? s[2] : s[0];
+        if (X >= lo && X < hi) { h = s[1] + (s[3] - s[1]) * (X - s[0]) / (s[2] - s[0]); break; }
+      }
+      RIDGE[i] = h;
+    }
+  })();
+
+  // ------------------------------------------------------------------ vector font
+  //  3x5 stroke font stored as continuous polylines ('|' = pen jump):
+  //  every glyph is 1-3 trails => very few canvas ops.
+  const GLY = [];
+  (function initGlyphs() {
+    var src = {
+      '0': '0,0 2,0 2,4 0,4 0,0',
+      '1': '1,0 1,4 | 0,4 2,4',
+      '2': '0,0 2,0 2,2 0,2 0,4 2,4',
+      '3': '0,0 2,0 2,4 0,4 | 0,2 2,2',
+      '4': '0,0 0,2 2,2 | 2,0 2,4',
+      '5': '2,0 0,0 0,2 2,2 2,4 0,4',
+      '6': '2,0 0,0 0,4 2,4 2,2 0,2',
+      '7': '0,0 2,0 1,4',
+      '8': '0,0 2,0 2,4 0,4 0,0 | 0,2 2,2',
+      '9': '0,0 2,0 2,4 | 0,0 0,2 2,2',
+      'A': '0,4 0,1 1,0 2,1 2,4 | 0,2 2,2',
+      'B': '0,0 0,4 | 0,0 2,0 2,2 0,2 | 2,2 2,4 0,4',
+      'C': '2,0 0,0 0,4 2,4',
+      'D': '0,0 0,4 | 0,0 1.5,0 2,1.5 2,2.5 1.5,4 0,4',
+      'E': '2,0 0,0 0,4 2,4 | 0,2 1.5,2',
+      'F': '2,0 0,0 0,4 | 0,2 1.5,2',
+      'G': '2,0 0,0 0,4 2,4 2,2 1,2',
+      'H': '0,0 0,4 | 2,0 2,4 | 0,2 2,2',
+      'I': '1,0 1,4 | 0,0 2,0 | 0,4 2,4',
+      'K': '0,0 0,4 | 2,0 0,2 2,4',
+      'L': '0,0 0,4 2,4',
+      'M': '0,4 0,0 1,2 2,0 2,4',
+      'N': '0,4 0,0 2,4 2,0',
+      'O': '0,0 2,0 2,4 0,4 0,0',
+      'P': '0,4 0,0 2,0 2,2 0,2',
+      'R': '0,4 0,0 2,0 2,2 0,2 | 1,2 2,4',
+      'S': '2,0 0,0 0,2 2,2 2,4 0,4',
+      'T': '0,0 2,0 | 1,0 1,4',
+      'U': '0,0 0,4 2,4 2,0',
+      'V': '0,0 1,4 2,0',
+      'W': '0,0 0,4 1,2 2,4 2,0',
+      'X': '0,0 2,4 | 2,0 0,4',
+      'Y': '0,0 1,2 2,0 | 1,2 1,4',
+      'Z': '0,0 2,0 0,4 2,4'
+    };
+    for (var k in src) {
+      var parts = src[k].split('|'), glyph = [], i, j;
+      for (i = 0; i < parts.length; i++) {
+        var pts = parts[i].replace(/^\s+/, '').replace(/\s+$/, '').split(/\s+/);
+        var pl = [];
+        for (j = 0; j < pts.length; j++) {
+          var xy = pts[j].split(',');
+          pl.push(parseFloat(xy[0]), parseFloat(xy[1]));
+        }
+        glyph.push(pl);
+      }
+      GLY[k.charCodeAt(0)] = glyph;
+    }
+  })();
+
+  //  bake a string into screen-space polylines once at init
+  function makeLabel(str, cx, top, unit, adv, center) {
+    var n = str.length;
+    var w = n * adv - (adv - 3 * unit);
+    var x0 = center ? cx - w * 0.5 : cx;
+    var out = [], i, p, k;
+    for (i = 0; i < n; i++) {
+      var g = GLY[str.charCodeAt(i)];
+      if (!g) continue;
+      var ox = x0 + i * adv;
+      for (p = 0; p < g.length; p++) {
+        var src = g[p], dst = [];
+        for (k = 0; k < src.length; k += 2) dst.push(ox + src[k] * unit, top + src[k + 1] * unit);
+        out.push(dst);
+      }
+    }
+    return out;
+  }
+
+  //  HUD labels (baked once)
+  const L_TITLE = makeLabel('BATTLEZONE', 80, 54, 2.3, 9.4, true);
+  const L_START = makeLabel('TAP TO START', 80, 92, 1.25, 5.0, true);
+  const L_HI = makeLabel('HI', 68, 118, 1.2, 4.6, false);
+  const L_GAMEOVER = makeLabel('GAME OVER', 80, 58, 2.0, 8.0, true);
+  const L_RETRY = makeLabel('TAP RETRY', 80, 106, 1.25, 5.0, true);
+  const L_LEFT = makeLabel('LEFT', 80, 107, 1.5, 6.0, true);
+  const L_RIGHT = makeLabel('RIGHT', 80, 107, 1.5, 6.0, true);
+  const L_REAR = makeLabel('REAR', 80, 107, 1.5, 6.0, true);
+  const L_RANGE = makeLabel('IN RANGE', 80, 121, 1.2, 4.8, true);
+  const L_BLOCKED = makeLabel('BLOCKED', 80, 107, 1.4, 5.6, true);
+
+  // ------------------------------------------------------------------ game state
+  const G = {
+    mode: 0,                 // 0 title, 1 play, 2 dying/respawn, 3 game over
+    t: 0,
+    px: 0, py: -22000, pang: 0.22,
+    lives: 3, score: 0, hi: 0, kills: 0, nextBonus: 20,
+    invuln: 0, bounce: 0, blockT: 0, fireCd: 0,
+    inTurn: 0, inDrive: 0,
+    crownPush: 0,                    // 表冠本帧累积推进量（+前进/-后退），step 消费后清零
+    pShell: { on: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, ang: 0 },
+    eShell: { on: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, ang: 0 },
+    rob: {
+      on: false, x: 0, y: 0, ang: 0, goal: 0, action: 0, skill: 0.3, mode: 0,
+      fTimer: 0, dish: 0, aimErr: 0.06, super: false, score: 0
+    },
+    respawn: 0.8,
+    sau: { on: false, x: 0, y: 0, vx: 0, vy: 0, ang: 0, life: 0, spin: 0 },
+    sauTimer: 12,
+    exp: { on: false, x: 0, y: 0, t: 0, dur: 0.5, r: 12 },
+    deb: { on: false },
+    dist: 1e9, relBearing: 0, sweep: 0, blip: 0, rangeT: 0, inR: 0
+  };
+  // debris chunks (4 in the lite build)
+  const DEB = [];
+  for (var di = 0; di < 4; di++) DEB.push({ on: false, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, ang: 0, spin: 0 });
+  // volcano smoke rocks (VOLCNO: 5 particles, gravity pulls them back)
+  const ROCKS = [];
+  for (var ri = 0; ri < 5; ri++) ROCKS.push({ on: false, x: 0, y: 0, vx: 0, vy: 0 });
+
+  //  scratch buffers (pre-allocated)
+  const V_D = new Array(30), V_L = new Array(30), V_Z = new Array(30);
+
+  // ------------------------------------------------------------------ runtime globals
+  //  watchbot 实机标定：单次绘制 path 的点数是硬红线（96 点安全、192 点几帧内冻死）。
+  //  Battlezone 原来把整帧线框塞进一条 path 一次 stroke，峰值 153 点 = 踩线。
+  //  这层薄代理把整帧所有线框自动切成多条 ≤44 点的独立 path，每条各自 stroke。
+  //  游戏逻辑完全不感知，改动只在渲染原语（moveTo/lineTo/stroke）处。
+  var CTX = null;        // 代理对象（同时是 context 就绪标志）
+  var REAL = null;       // 真正的 canvas context，只在 onReady 建一次
+  var PN = 0;            // 当前 path 已累积点数
+  var PCAP = 24;         // 在 moveTo(抬笔)处检查；最长单条 trail ~19 点，24+19=43 ≤44 安全线
+  var STROKES = 0;       // 本帧 stroke 次数（诊断用）
+  var TIMER = 0;
+  var RUNNING = false;
+  var CA = 1, SA = 0, VY = 0;     // camera cos/sin, vertical view offset (bounce shake)
+  var PX = 0, PY = 0, PD = 0, POK = false;
+  var TDOWN = false, TSX = 0, TSY = 0, TMOVED = false, TT0 = 0;
+  var FCOUNT = 0;
+  // 传感器转向：加速度计 game 模式（20ms）为主，陀螺仪 z 轴为后备；两者都写 tiltTurn
+  var TILT_CAL = 0, TILT_HAVE = false;   // 加速度计 x 轴静止基准（校准零位）
+  var TILT_TURN = 0;                      // 本帧转向输入 [-1,1]，step 消费
+  var GYRO_HAVE = false;                  // 陀螺仪是否订阅成功
+  var SENSOR_ON = false;                  // 传感器是否已订阅（防重复）
+  var GYRO_LAST = 0;
+
+  function dlog(s) {
+    if (DEBUG_LOG) console.log(s);
+  }
+
+  // ------------------------------------------------------------------ sensors
+  //  加速度计 game 模式（interval:'game' ≈20ms）做倾斜转向：以佩戴静止时的 x 轴读数为
+  //  零位，左右倾斜量 → 转向。陀螺仪 z 角速度（文档无 interval，≈200ms）作为后备，
+  //  直接积分成转向。两者都写 TILT_TURN，step 里消费。
+  //  注：回调参数是系统给的 {x,y,z}，无法避免这次小分配；但频率 20ms/次且与帧循环解耦，
+  //  不在 render()/step() 内，不违反"每帧零分配"的核心约束。
+  function startSensors() {
+    if (SENSOR_ON) return;
+    SENSOR_ON = true;
+    try {
+      sensor.subscribeAccelerometer({
+        interval: 'game',
+        callback: function (ret) {
+          if (!ret) return;
+          var ax = ret.x || 0;
+          if (!TILT_HAVE) { TILT_CAL = ax; TILT_HAVE = true; return; }
+          var d = ax - TILT_CAL;
+          if (d > -TILT_DEAD && d < TILT_DEAD) { TILT_TURN = 0; return; }
+          var t = d > 0 ? (d - TILT_DEAD) : (d + TILT_DEAD);
+          t = t / (TILT_FULL - TILT_DEAD);
+          TILT_TURN = clamp(t, -1, 1);
+        },
+        fail: function (d, code) { dlog('BZ acc fail=' + code); }
+      });
+    } catch (err) { dlog('BZ acc err ' + err); }
+    try {
+      sensor.subscribeGyroscope({
+        // 陀螺仪文档无 interval 参数；传 'game' 若被忽略也无损
+        interval: 'game',
+        callback: function (ret) {
+          if (!ret) return;
+          var z = ret.z || 0;
+          if (z > -GYRO_DEAD && z < GYRO_DEAD) { return; }
+          GYRO_HAVE = true;
+          GYRO_LAST = z;
+          // 陀螺仪优先：有角速度时覆盖加速度计的转向值
+          TILT_TURN = clamp(z * GYRO_GAIN, -1, 1);
+        },
+        fail: function (d, code) { dlog('BZ gyro fail=' + code); }
+      });
+    } catch (err) { dlog('BZ gyro err ' + err); }
+  }
+  function stopSensors() {
+    if (!SENSOR_ON) return;
+    SENSOR_ON = false;
+    TILT_HAVE = false; TILT_TURN = 0; GYRO_HAVE = false;
+    try { sensor.unsubscribeAccelerometer(); } catch (err) {}
+    try { sensor.unsubscribeGyroscope(); } catch (err) {}
+  }
+
+  // 分段 stroke：一条 path 点数到阈值就收尾、开新 path。
+  // 只在 moveTo（抬笔到新起点）时调用，所以不会把一条连续折线切断。
+  function segCheck() {
+    if (PN >= PCAP && REAL) {
+      REAL.stroke();
+      REAL.beginPath();
+      PN = 0;
+      STROKES++;
+    }
+  }
+
+  // 薄代理：把真 context 包起来，自动做分段。所有绘制原语都走它。
+  function makeCtx(r) {
+    return {
+      moveTo: function (x, y) { segCheck(); r.moveTo(x, y); PN++; },
+      lineTo: function (x, y) { r.lineTo(x, y); PN++; },
+      beginPath: function () { r.beginPath(); PN = 0; },
+      stroke: function () { if (PN > 0) { r.stroke(); STROKES++; PN = 0; } },
+      clearRect: function () { r.clearRect.apply(r, arguments); },
+      set strokeStyle(v) { r.strokeStyle = v; },
+      set lineWidth(v) { r.lineWidth = v; },
+      set lineCap(v) { r.lineCap = v; }
+    };
+  }
+
+  // ------------------------------------------------------------------ projection
+  function proj(wx, wy, wz) {
+    var dx = wrapD(wx - G.px), dy = wrapD(wy - G.py);
+    var d = dx * CA + dy * SA;
+    if (d < 80) { POK = false; return; }
+    var l = -dx * SA + dy * CA;
+    PX = CX + FOCAL * l / d;
+    PY = CY + VY - FOCAL * wz / d;
+    PD = d; POK = true;
+  }
+
+  //  2-op line: moveTo + lineTo
+  function ln(x1, y1, x2, y2) {
+    CTX.moveTo(x1, y1);
+    CTX.lineTo(x2, y2);
+  }
+
+  //  Draw a wireframe model as trails: translate, yaw-rotate, project, clip
+  //  each edge at NEAR, emit moveTo once per trail (lineTo per point).
+  function drawModel(mid, wx, wy, yaw, zoff, maxD) {
+    var pts = M_PTS[mid], tr = M_TR[mid];
+    var n = pts.length / 3, i, ti, j, p;
+    var dx = wrapD(wx - G.px), dy = wrapD(wy - G.py);
+    var cD = dx * CA + dy * SA;          // centre depth
+    var cL = -dx * SA + dy * CA;         // centre lateral
+    var rr = M_R[mid];
+    if (cD < NEAR - rr || cD > (maxD || FAR)) return;
+    var dmin = cD - rr; if (dmin < 1) dmin = 1;
+    if (cL - rr > dmin * 0.78 + rr) return;
+    if (cL + rr < -(dmin * 0.78 + rr)) return;
+    var rel = G.pang - yaw;
+    var rc = Math.cos(rel), rs = Math.sin(rel);
+    for (i = 0; i < n; i++) {
+      p = i * 3;
+      var lx = pts[p], ly = pts[p + 1], lz = pts[p + 2] + zoff;
+      V_D[i] = cD + lx * rc + ly * rs;
+      V_L[i] = cL - lx * rs + ly * rc;
+      V_Z[i] = lz;
+    }
+    for (ti = 0; ti < tr.length; ti++) {
+      var trail = tr[ti];
+      var penAtV = -1;               // vertex the pen currently sits on (unclipped)
+      for (j = 0; j < trail.length - 1; j++) {
+        var a = trail[j], b = trail[j + 1];
+        var da = V_D[a], db = V_D[b];
+        if (da <= NEAR && db <= NEAR) { penAtV = -1; continue; }
+        var x1, y1, x2, y2;
+        if (da <= NEAR) {
+          var t = (NEAR - da) / (db - da);
+          var l = V_L[a] + (V_L[b] - V_L[a]) * t;
+          var z = V_Z[a] + (V_Z[b] - V_Z[a]) * t;
+          x1 = CX + FOCAL * l / NEAR; y1 = CY + VY - FOCAL * z / NEAR;
+          x2 = CX + FOCAL * V_L[b] / db; y2 = CY + VY - FOCAL * V_Z[b] / db;
+        } else if (db <= NEAR) {
+          var t2 = (NEAR - db) / (da - db);
+          var l2 = V_L[b] + (V_L[a] - V_L[b]) * t2;
+          var z2 = V_Z[b] + (V_Z[a] - V_Z[b]) * t2;
+          x1 = CX + FOCAL * l2 / NEAR; y1 = CY + VY - FOCAL * z2 / NEAR;
+          x2 = CX + FOCAL * V_L[a] / da; y2 = CY + VY - FOCAL * V_Z[a] / da;
+        } else {
+          x1 = CX + FOCAL * V_L[a] / da; y1 = CY + VY - FOCAL * V_Z[a] / da;
+          x2 = CX + FOCAL * V_L[b] / db; y2 = CY + VY - FOCAL * V_Z[b] / db;
+        }
+        if ((x1 < -8 && x2 < -8) || (x1 > CW + 8 && x2 > CW + 8) ||
+            (y1 < -8 && y2 < -8) || (y1 > CH + 8 && y2 > CH + 8)) { penAtV = -1; continue; }
+        if (penAtV !== a) CTX.moveTo(x1, y1);
+        CTX.lineTo(x2, y2);
+        penAtV = (db > NEAR) ? b : -1;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ terrain
+  function drawTerrain() {
+    var hy = CY + VY;
+    // horizon line
+    ln(12, hy, CW - 12, hy);
+
+    // scrolling mountain ridge: 13 sample columns -> 13 canvas ops
+    var a = G.pang % TWO_PI;
+    if (a < 0) a += TWO_PI;
+    var camMx = a * MTN_RAD;
+    var cols = 13, i, sx, m, u, i0, f, i1, h, y;
+    for (i = 0; i < cols; i++) {
+      sx = 8 + i * 12;
+      m = camMx + (sx - CX) / MTN_K;
+      u = (m / MTN_CYC) * RIDGE_N;
+      u = u - Math.floor(u / RIDGE_N) * RIDGE_N;
+      i0 = u | 0;
+      if (i0 >= RIDGE_N) i0 -= RIDGE_N;
+      i1 = i0 + 1; if (i1 >= RIDGE_N) i1 -= RIDGE_N;
+      f = u - (u | 0);
+      h = RIDGE[i0] + (RIDGE[i1] - RIDGE[i0]) * f;
+      y = hy - h * MTN_K;
+      if (i === 0) CTX.moveTo(sx, y); else CTX.lineTo(sx, y);
+    }
+
+    // volcano landmark on the horizon + smoke rocks
+    var rel = normAng(VOLCANO_BEAR - G.pang);
+    if (rel > -0.60 && rel < 0.60) {
+      var vx = CX + FOCAL * Math.tan(rel);
+      CTX.moveTo(vx - 28, hy + 1);
+      CTX.lineTo(vx - 7, hy - 13);
+      CTX.lineTo(vx + 7, hy - 13);
+      CTX.lineTo(vx + 28, hy + 1);
+      for (i = 0; i < 5; i++) {
+        var rk = ROCKS[i];
+        if (rk.on) ln(vx + rk.x - 1.2, hy - 14 - rk.y, vx + rk.x + 1.2, hy - 14 - rk.y);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ scene draw
+  function drawObstacles() {
+    for (var i = 0; i < OBST.length; i++) {
+      var o = OBST[i];
+      drawModel(o.m, o.x, o.y, o.ang, 0, OBST_MAX_D);
+    }
+  }
+
+  function drawRobot() {
+    var r = G.rob;
+    if (!r.on) return;
+    drawModel(MID_TANK, r.x, r.y, r.ang, 0);
+    drawModel(MID_DISH, r.x, r.y, r.dish, 210);
+  }
+
+  function drawShells() {
+    var s = G.pShell;
+    if (s.on) drawModel(MID_SHELL, s.x, s.y, s.ang, 0);
+    s = G.eShell;
+    if (s.on) drawModel(MID_SHELL, s.x, s.y, s.ang, 0);
+  }
+
+  function drawFx() {
+    var e = G.exp;
+    if (e.on) {
+      proj(e.x, e.y, 0);
+      if (POK) {
+        var p = e.t / e.dur;
+        if (p > 1) p = 1;
+        var R = e.r * (0.25 + 0.75 * p);
+        var rot = e.t * 3.2, i;
+        for (i = 0; i < 3; i++) {
+          var ang = rot + i * (PI / 3);
+          var ca = Math.cos(ang) * R, sa = Math.sin(ang) * R;
+          ln(PX - ca, PY - sa, PX + ca, PY + sa);
+        }
+      }
+    }
+    if (G.deb.on) {
+      for (var k = 0; k < 4; k++) {
+        var d = DEB[k];
+        if (!d.on) continue;
+        proj(d.x, d.y, d.z);
+        if (!POK) continue;
+        var h = FOCAL * 130 / PD;
+        if (h < 2) h = 2;
+        if (h > 9) h = 9;
+        var ca2 = Math.cos(d.ang) * h, sa2 = Math.sin(d.ang) * h;
+        ln(PX - ca2, PY - sa2, PX + ca2, PY + sa2);
+      }
+    }
+  }
+
+  function drawLabel(arr) {
+    for (var i = 0; i < arr.length; i++) {
+      var pl = arr[i];
+      CTX.moveTo(pl[0], pl[1]);
+      for (var k = 2; k < pl.length; k += 2) CTX.lineTo(pl[k], pl[k + 1]);
+    }
+  }
+
+  function drawDigits3(v, x, y, unit, adv) {
+    if (v > 999) v = 999;
+    if (v < 0) v = 0;
+    var d0 = (v / 100) | 0, d1 = ((v / 10) | 0) % 10, d2 = v % 10;
+    for (var i = 0; i < 3; i++) {
+      var g = GLY[48 + (i === 0 ? d0 : i === 1 ? d1 : d2)];
+      var ox = x + i * adv;
+      for (var p = 0; p < g.length; p++) {
+        var pl = g[p];
+        CTX.moveTo(ox + pl[0] * unit, y + pl[1] * unit);
+        for (var k = 2; k < pl.length; k += 2) CTX.lineTo(ox + pl[k] * unit, y + pl[k + 1] * unit);
+      }
+    }
+  }
+
+  function drawRadar() {
+    var rx = 80, ry = 31;
+    ln(rx - 26, ry, rx + 26, ry);                                  // baseline
+    CTX.moveTo(rx - 15, ry - 17);                                  // V wedge
+    CTX.lineTo(rx, ry - 22);
+    CTX.lineTo(rx + 15, ry - 17);
+    ln(rx, ry - 22, rx, ry - 26);
+    var s = G.sweep;
+    ln(rx, ry, rx + Math.sin(s) * 20, ry - Math.cos(s) * 20);      // sweep
+    if (G.blip > 0 && G.rob.on) {
+      var rr = G.dist / RADAR_RANGE;
+      if (rr > 1) rr = 1;
+      var bx = rx + Math.sin(G.relBearing) * rr * 21;
+      var by = ry - Math.cos(G.relBearing) * rr * 21;
+      ln(bx - 2, by, bx + 2, by);
+      ln(bx, by - 2, bx, by + 2);
+    }
+  }
+
+  function drawLives() {
+    var n = G.lives, i, bx;
+    for (i = 0; i < n; i++) {
+      bx = 80 + (i - (n - 1) * 0.5) * 10;
+      CTX.moveTo(bx - 3, 143.5);
+      CTX.lineTo(bx, 140.5);
+      CTX.lineTo(bx + 3, 143.5);
+    }
+  }
+
+  function drawCrosshair() {
+    var fire = false;
+    if (G.rob.on) {
+      var dx = wrapD(G.rob.x - G.px), dy = wrapD(G.rob.y - G.py);
+      var err = normAng(Math.atan2(dy, dx) - G.pang);
+      if (err > -0.17 && err < 0.17) fire = true;
+    }
+    if (fire) {
+      CTX.moveTo(CX, CY - 9);
+      CTX.lineTo(CX + 9, CY);
+      CTX.lineTo(CX, CY + 9);
+      CTX.lineTo(CX - 9, CY);
+      CTX.lineTo(CX, CY - 9);
+    } else {
+      ln(CX - 19, CY, CX - 12, CY);
+      ln(CX + 12, CY, CX + 19, CY);
+      ln(CX, CY - 19, CX, CY - 12);
+      ln(CX, CY + 12, CX, CY + 19);
+    }
+  }
+
+  function drawHud() {
+    var flash = ((G.t * 2.5) | 0) & 1;
+    if (G.mode === 0) {
+      drawLabel(L_TITLE);
+      drawLabel(L_HI);
+      drawDigits3(G.hi, 79, 118, 1.2, 4.6);
+      if (flash) drawLabel(L_START);
+      return;
+    }
+    if (G.mode === 3) {
+      drawLabel(L_GAMEOVER);
+      drawDigits3(G.score, 67, 80, 2.2, 8.8);
+      if (flash) drawLabel(L_RETRY);
+      return;
+    }
+    drawRadar();
+    drawDigits3(G.score, 12, 48, 1.6, 6.4);
+    drawLives();
+    drawCrosshair();
+    if (G.mode === 1) {
+      if (G.blockT > 0) {
+        if (flash) drawLabel(L_BLOCKED);
+      } else if (G.rob.on) {
+        if (G.rangeT > 0 && flash) drawLabel(L_RANGE);
+        if (Math.abs(G.relBearing) > 0.62 && flash) {
+          if (Math.abs(G.relBearing) > 2.35) drawLabel(L_REAR);
+          else if (G.relBearing > 0) drawLabel(L_LEFT);
+          else drawLabel(L_RIGHT);
+        }
+      }
+    }
+  }
+
+  function render() {
+    CA = Math.cos(G.pang);
+    SA = Math.sin(G.pang);
+    VY = G.bounce * 7;
+    CTX.clearRect(0, 0, CW, CH);
+    // style 必须在任何分段 stroke 之前设好：分段发生在 moveTo 里，比末尾 stroke 早。
+    // 且实测 BlueOS 的 style 不跨帧保持，所以每帧都要重设。
+    CTX.strokeStyle = COL;
+    CTX.lineWidth = 1;
+    CTX.beginPath();
+    drawTerrain();
+    if (G.mode === 0) {
+      drawHud();
+    } else {
+      if (G.mode !== 3) drawObstacles();
+      if (G.rob.on) drawRobot();
+      if (G.sau.on) drawModel(MID_SAUCER, G.sau.x, G.sau.y, G.sau.ang, 0);
+      drawShells();
+      drawFx();
+      drawHud();
+    }
+    // 收尾最后一段（前面每到一个阈值已各 stroke 过一次）
+    CTX.stroke();
+  }
+
+  // ------------------------------------------------------------------ game logic
+  function spotFree(x, y, minD) {
+    for (var i = 0; i < OBST.length; i++) {
+      var o = OBST[i];
+      var dx = wrapD(x - o.x), dy = wrapD(y - o.y);
+      var r = o.br + minD;
+      if (dx * dx + dy * dy < r * r) return false;
+    }
+    return true;
+  }
+
+  function startGame() {
+    G.mode = 1; G.t = 0;
+    G.px = 0; G.py = -22000; G.pang = 0.22;
+    G.lives = 3; G.score = 0; G.kills = 0; G.nextBonus = 20;
+    G.invuln = 1.6; G.bounce = 0; G.blockT = 0; G.fireCd = 0;
+    G.inTurn = 0; G.inDrive = 0; G.crownPush = 0;
+    TILT_HAVE = false; TILT_TURN = 0;   // 开局重新校准加速度计零位
+    G.pShell.on = false; G.eShell.on = false;
+    G.rob.on = false; G.rob.score = 0;
+    G.respawn = 0.7;
+    G.sau.on = false; G.sauTimer = 14;
+    G.exp.on = false; G.deb.on = false;
+    G.sweep = 0; G.blip = 0; G.dist = 1e9; G.relBearing = 0;
+    G.rangeT = 0; G.inR = 0;
+    for (var i = 0; i < 4; i++) DEB[i].on = false;
+  }
+
+  function startExp(x, y, big) {
+    var e = G.exp;
+    e.on = true; e.x = x; e.y = y; e.t = 0;
+    e.dur = big ? 0.62 : 0.36;
+    e.r = big ? 27 : 13;
+  }
+
+  function spawnDebris(x, y) {
+    for (var i = 0; i < 4; i++) {
+      var p = DEB[i];
+      var a = Math.random() * TWO_PI;
+      var sp = 220 + Math.random() * 420;
+      p.on = true; p.x = x; p.y = y; p.z = 50;
+      p.vx = Math.cos(a) * sp; p.vy = Math.sin(a) * sp;
+      p.vz = 520 + Math.random() * 780;
+      p.ang = Math.random() * TWO_PI;
+      p.spin = (Math.random() * 2 - 1) * 7;
+    }
+    G.deb.on = true;
+  }
+
+  function tryFire() {
+    if (G.mode !== 1 || G.pShell.on || G.fireCd > 0) return;
+    var a = G.pang;
+    var s = G.pShell;
+    s.on = true; s.ang = a; s.life = SHELL_LIFE_P;
+    s.x = wrapPos(G.px + Math.cos(a) * 480);
+    s.y = wrapPos(G.py + Math.sin(a) * 480);
+    s.vx = Math.cos(a) * SHELL_SPD_P;
+    s.vy = Math.sin(a) * SHELL_SPD_P;
+    G.fireCd = FIRE_CD;
+    dlog('BZ fire');
+  }
+
+  function killRobot() {
+    var r = G.rob;
+    r.on = false;
+    startExp(r.x, r.y, 1);
+    spawnDebris(r.x, r.y);
+    G.score += r.super ? 3 : 1;
+    G.kills++;
+    if (G.score >= G.nextBonus) {
+      if (G.lives < 5) G.lives++;
+      G.nextBonus = G.score + 30;
+    }
+    if (G.score > G.hi) G.hi = G.score;
+    G.respawn = 1.1;
+    G.blip = 0;
+    dlog('BZ kill score=' + G.score);
+  }
+
+  function killSaucer() {
+    var s = G.sau;
+    s.on = false;
+    startExp(s.x, s.y, 1);
+    G.score += 5;
+    if (G.score > G.hi) G.hi = G.score;
+    G.sauTimer = 16 + Math.random() * 10;
+    dlog('BZ saucer down');
+  }
+
+  function hitPlayer() {
+    startExp(G.px, G.py, 1);
+    spawnDebris(G.px, G.py);
+    G.eShell.on = false;
+    G.pShell.on = false;
+    G.bounce = 1;
+    G.rob.score++;
+    G.lives--;
+    dlog('BZ hit lives=' + G.lives);
+    if (G.lives > 0) {
+      G.mode = 2;
+      G.respawn = 1.25;
+      G.rob.on = false;
+      G.blip = 0;
+    } else {
+      G.mode = 3;
+      G.rob.on = false;
+      G.sau.on = false;
+      if (G.score > G.hi) G.hi = G.score;
+    }
+  }
+
+  function respawnPlayer() {
+    for (var k = 0; k < 24; k++) {
+      var x = (Math.random() * 2 - 1) * 25000;
+      var y = (Math.random() * 2 - 1) * 25000;
+      if (spotFree(x, y, 1400)) { G.px = x; G.py = y; break; }
+    }
+    G.pang = Math.random() * TWO_PI;
+    G.invuln = 1.6;
+    G.mode = 1;
+    G.respawn = 0.8;
+    G.bounce = 0;
+    G.pShell.on = false; G.eShell.on = false;
+  }
+
+  function spawnRobot() {
+    var r = G.rob;
+    for (var k = 0; k < 24; k++) {
+      var a = G.pang + (Math.random() * 2 - 1) * 2.2;
+      if (Math.random() < 0.3) a = Math.random() * TWO_PI;
+      var d = 15000 + Math.random() * 8000;
+      var x = wrapPos(G.px + Math.cos(a) * d);
+      var y = wrapPos(G.py + Math.sin(a) * d);
+      if (!spotFree(x, y, 700)) continue;
+      var dx = wrapD(x - G.px), dy = wrapD(y - G.py);
+      if (dx * dx + dy * dy < 9000 * 9000) continue;
+      r.x = x; r.y = y; break;
+    }
+    r.on = true;
+    r.fTimer = 0; r.action = 0.9; r.mode = 0;
+    r.ang = Math.random() * TWO_PI; r.goal = r.ang;
+    r.dish = Math.random() * TWO_PI;
+    r.super = G.kills >= 6 && (G.kills % 3 === 0);
+    r.score = 0;
+    G.blip = 0;
+    G.dist = 1e9;
+  }
+
+  function tankBlockedByWorld(x, y, radius) {
+    for (var i = 0; i < OBST.length; i++) {
+      var o = OBST[i];
+      var dx = wrapD(x - o.x), dy = wrapD(y - o.y);
+      var r = o.br + radius;
+      if (dx * dx + dy * dy < r * r) return true;
+    }
+    return false;
+  }
+
+  // --- robot ---
+  function robotMove(dt) {
+    var r = G.rob;
+    var v = r.super ? ROBOT_SUPER_SPD : ROBOT_SPD;
+    var nx = wrapPos(r.x + Math.cos(r.ang) * v * dt);
+    var ny = wrapPos(r.y + Math.sin(r.ang) * v * dt);
+    if (tankBlockedByWorld(nx, ny, 0)) {
+      r.goal = normAng(r.ang + PI);
+      r.mode = 0; r.action = 0.45; r.skill = 0.1;
+      return;
+    }
+    var dx = wrapD(G.px - nx), dy = wrapD(G.py - ny);
+    if (dx * dx + dy * dy < 860 * 860) {
+      r.goal = normAng(r.ang + PI);
+      r.mode = 0; r.action = 0.45; r.skill = 0.1;
+      return;
+    }
+    r.x = nx; r.y = ny;
+  }
+
+  function robotTryFire() {
+    var r = G.rob, s = G.eShell;
+    if (s.on) return;
+    if (r.fTimer < 0.85) return;
+    var dx = wrapD(G.px - r.x), dy = wrapD(G.py - r.y);
+    var d2 = dx * dx + dy * dy;
+    if (d2 > 12500 * 12500 || d2 < 700 * 700) return;
+    var err = normAng(Math.atan2(dy, dx) - r.ang);
+    if (err > 0.105 || err < -0.105) return;
+    var a = r.ang + (Math.random() * 2 - 1) * r.aimErr;
+    s.on = true; s.ang = a; s.life = SHELL_LIFE_E;
+    s.x = wrapPos(r.x + Math.cos(a) * 620);
+    s.y = wrapPos(r.y + Math.sin(a) * 620);
+    s.vx = Math.cos(a) * SHELL_SPD_E;
+    s.vy = Math.sin(a) * SHELL_SPD_E;
+    dlog('BZ robFire');
+  }
+
+  function robotDecide(bearing) {
+    var r = G.rob;
+    var lead = G.score - r.score * 2;
+    if (lead < 0) lead = 0;
+    if (r.fTimer > 3.6 || (r.fTimer > 0.8 && Math.random() < 0.62)) {
+      r.goal = bearing; r.mode = 1;
+      r.action = 0.55 + Math.random() * 0.35;
+      r.skill = 0.34 - Math.min(0.26, lead * 0.012);
+      r.aimErr = 0.105 - Math.min(0.085, lead * 0.0025);
+    } else {
+      r.goal = normAng(r.ang + (Math.random() * 2 - 1) * 1.4);
+      r.mode = 0;
+      r.action = 0.5 + Math.random() * 0.4;
+      r.skill = 0.12;
+      r.aimErr = 0.07;
+    }
+  }
+
+  function updateRobot(dt) {
+    var r = G.rob;
+    if (!r.on) {
+      G.respawn -= dt;
+      if (G.respawn <= 0 && G.mode === 1) spawnRobot();
+      return;
+    }
+    r.fTimer += dt;
+    r.dish += 3.4 * dt;
+    if (r.dish > TWO_PI) r.dish -= TWO_PI;
+
+    var dx = wrapD(G.px - r.x), dy = wrapD(G.py - r.y);
+    var dist = Math.sqrt(dx * dx + dy * dy);
+    var bearing = Math.atan2(dy, dx);
+    var step = ROBOT_TURN * dt;
+
+    if (r.action > 0) {
+      r.action -= dt;
+      var dg = normAng(r.ang - r.goal);
+      var adg = dg < 0 ? -dg : dg;
+      if (adg >= r.skill) {
+        r.ang = normAng(r.ang - (dg > 0 ? step : -step));
+        robotTryFire();
+      } else {
+        if (adg > 0.001) {
+          if (adg <= step) r.ang = r.goal;
+          else r.ang = normAng(r.ang - (dg > 0 ? step : -step));
+        }
+        robotTryFire();
+        if (dist > 4800 || adg < 0.03) robotMove(dt);
+      }
+    } else {
+      robotDecide(bearing);
+      r.action = r.action < 0.2 ? 0.2 : r.action;
+    }
+  }
+
+  // --- saucer ---
+  function updateSaucer(dt) {
+    var s = G.sau;
+    if (s.on) {
+      s.x = wrapPos(s.x + s.vx * dt);
+      s.y = wrapPos(s.y + s.vy * dt);
+      s.ang = normAng(s.ang + s.spin * dt);
+      s.life -= dt;
+      if (s.life <= 0) s.on = false;
+    } else if (G.mode === 1) {
+      G.sauTimer -= dt;
+      if (G.sauTimer <= 0) {
+        if (G.score >= 6) {
+          var a = Math.random() * TWO_PI, d = 15000 + Math.random() * 6000;
+          s.x = wrapPos(G.px + Math.cos(a) * d);
+          s.y = wrapPos(G.py + Math.sin(a) * d);
+          var av = Math.random() * TWO_PI, sp = 850 + Math.random() * 500;
+          s.vx = Math.cos(av) * sp; s.vy = Math.sin(av) * sp;
+          s.ang = av; s.spin = (Math.random() < 0.5 ? -1 : 1) * 1.8;
+          s.life = 13; s.on = true;
+        }
+        G.sauTimer = 14 + Math.random() * 8;
+      }
+    }
+  }
+
+  // --- shells + collisions ---
+  function updateShells(dt) {
+    var s, dx, dy, i, o, rr, hit, killed;
+
+    s = G.pShell;
+    if (s.on) {
+      s.x = wrapPos(s.x + s.vx * dt);
+      s.y = wrapPos(s.y + s.vy * dt);
+      s.life -= dt;
+      hit = false; killed = false;
+      if (G.rob.on) {
+        dx = wrapD(G.rob.x - s.x); dy = wrapD(G.rob.y - s.y);
+        if (dx * dx + dy * dy < 620 * 620) { killRobot(); hit = true; killed = true; }
+      }
+      if (!killed && G.sau.on) {
+        dx = wrapD(G.sau.x - s.x); dy = wrapD(G.sau.y - s.y);
+        if (dx * dx + dy * dy < 760 * 760) { killSaucer(); hit = true; killed = true; }
+      }
+      if (!killed) {
+        for (i = 0; i < OBST.length; i++) {
+          o = OBST[i];
+          dx = wrapD(s.x - o.x); dy = wrapD(s.y - o.y);
+          rr = o.r;
+          if (dx * dx + dy * dy < rr * rr) { hit = true; break; }
+        }
+      }
+      if (!killed && (hit || s.life <= 0)) {
+        s.on = false;
+        if (hit) startExp(s.x, s.y, 0);
+      }
+    }
+
+    s = G.eShell;
+    if (s.on) {
+      s.x = wrapPos(s.x + s.vx * dt);
+      s.y = wrapPos(s.y + s.vy * dt);
+      s.life -= dt;
+      hit = false;
+      if (G.mode === 1 && G.invuln <= 0) {
+        dx = wrapD(G.px - s.x); dy = wrapD(G.py - s.y);
+        if (dx * dx + dy * dy < 520 * 520) { hitPlayer(); return; }
+      }
+      for (i = 0; i < OBST.length; i++) {
+        o = OBST[i];
+        dx = wrapD(s.x - o.x); dy = wrapD(s.y - o.y);
+        rr = o.r;
+        if (dx * dx + dy * dy < rr * rr) { hit = true; break; }
+      }
+      if (hit || s.life <= 0) {
+        s.on = false;
+        if (hit) startExp(s.x, s.y, 0);
+      }
+    }
+  }
+
+  function updateExplosions(dt) {
+    if (G.exp.on) {
+      G.exp.t += dt;
+      if (G.exp.t >= G.exp.dur) G.exp.on = false;
+    }
+    if (G.deb.on) {
+      var any = false, i, p;
+      for (i = 0; i < 4; i++) {
+        p = DEB[i];
+        if (!p.on) continue;
+        p.vz -= 1300 * dt;
+        p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+        p.ang += p.spin * dt;
+        if (p.z < -20) p.on = false;
+        else any = true;
+      }
+      G.deb.on = any;
+    }
+  }
+
+  function updateRocks(dt) {
+    for (var i = 0; i < 5; i++) {
+      var r = ROCKS[i];
+      if (r.on) {
+        r.x += r.vx * dt; r.y += r.vy * dt;
+        r.vy -= 110 * dt;
+        if (r.vy < 0 && r.y < 0) r.on = false;
+      } else if (Math.random() < 0.04) {
+        r.on = true; r.x = 0; r.y = 0;
+        r.vx = (Math.random() * 2 - 1) * 22;
+        r.vy = 55 + Math.random() * 45;
+      }
+    }
+  }
+
+  function updateHud(dt) {
+    G.sweep += 3.2 * dt;
+    if (G.sweep > TWO_PI) G.sweep -= TWO_PI;
+    if (G.blip > 0) G.blip -= 1.4 * dt;
+    if (G.blockT > 0) G.blockT -= dt;
+    if (G.rob.on) {
+      var dx = wrapD(G.rob.x - G.px), dy = wrapD(G.rob.y - G.py);
+      G.dist = Math.sqrt(dx * dx + dy * dy);
+      G.relBearing = normAng(Math.atan2(dy, dx) - G.pang);
+      var sd = normAng(G.relBearing - G.sweep);
+      if (sd < 0) sd = -sd;
+      if (sd < 0.26 && G.dist < RADAR_RANGE) G.blip = 1;
+      if (G.dist < RADAR_RANGE) {
+        if (!G.inR) { G.inR = 1; G.rangeT = 2.0; }
+      } else {
+        G.inR = 0;
+      }
+      if (G.rangeT > 0) G.rangeT -= dt;
+    } else {
+      G.dist = 1e9; G.inR = 0;
+      if (G.rangeT > 0) G.rangeT -= dt;
+    }
+  }
+
+  function step(dt) {
+    G.t += dt;
+    if (G.bounce > 0) {
+      G.bounce -= dt * 2.6;
+      if (G.bounce < 0) G.bounce = 0;
+    }
+    if (G.mode === 0) {
+      G.pang += 0.22 * dt;
+      updateRocks(dt);
+      return;
+    }
+    if (G.mode === 3) {
+      updateExplosions(dt);
+      updateRocks(dt);
+      return;
+    }
+    updateExplosions(dt);
+    updateRocks(dt);
+    if (G.invuln > 0) G.invuln -= dt;
+    if (G.mode === 2) {
+      G.respawn -= dt;
+      if (G.respawn <= 0) respawnPlayer();
+      return;
+    }
+
+    // --- mode 1: PLAY ---
+    if (G.fireCd > 0) G.fireCd -= dt;
+
+    // 转向：触摸拖动（TURN_RATE）+ 传感器（TILT_RATE）各自算角速度再叠加。
+    // 传感器符号取负：用户实测手腕左倾时画面右转，方向相反，故在此统一翻转
+    // （加速度计与陀螺仪都汇入 TILT_TURN，改这一处即可同时修正两者）。
+    var turnRate = G.inTurn * TURN_RATE - TILT_TURN * TILT_RATE;
+    TILT_TURN = 0;                       // 传感器转向按帧消费，避免重复计入
+    if (turnRate) G.pang = normAng(G.pang + turnRate * dt);
+
+    // 推进：触摸拖动（持续）+ 表冠增量（累积脉冲，本帧消费后清零）
+    var drive = G.inDrive;               // [-1,1] 持续档位
+    var crown = G.crownPush;             // 表冠本帧累积的推进距离（+前进/-后退）
+    G.crownPush = 0;
+    var stepDist = 0;
+    if (drive > 0.08 || drive < -0.08) {
+      var sp = drive > 0 ? FWD_SPD : REV_SPD;
+      stepDist += sp * drive * dt;
+    }
+    if (crown) stepDist += crown;
+    if (stepDist > -1 && stepDist < 1) stepDist = 0;
+    if (stepDist) {
+      var nx = wrapPos(G.px + Math.cos(G.pang) * stepDist);
+      var ny = wrapPos(G.py + Math.sin(G.pang) * stepDist);
+      var blocked = false;
+      if (tankBlockedByWorld(nx, ny, PLAYER_R)) blocked = true;
+      if (!blocked && G.rob.on) {
+        var rdx = wrapD(G.rob.x - nx), rdy = wrapD(G.rob.y - ny);
+        if (rdx * rdx + rdy * rdy < 840 * 840) blocked = true;
+      }
+      if (blocked) {
+        G.blockT = 0.9;
+        G.bounce = 0.85;
+        G.crownPush = 0;                 // 撞墙丢弃本帧表冠推进
+      } else {
+        G.px = nx; G.py = ny;
+      }
+    }
+
+    updateShells(dt);
+    if (G.mode !== 1) return;   // hitPlayer may have switched state
+    updateRobot(dt);
+    updateSaucer(dt);
+    updateHud(dt);
+  }
+
+  // ------------------------------------------------------------------ frame loop
+  var SLOWFLIP = 0;
+  function frame() {
+    if (!RUNNING || !CTX) return;
+    if (G.mode === 0 || G.mode === 3) {
+      SLOWFLIP ^= 1;
+      if (SLOWFLIP) { step(DT); return; }   // static screens redraw at ~4 fps
+    }
+    var t0 = Date.now();
+    STROKES = 0;
+    try {
+      step(DT);
+      render();
+    } catch (err) {
+      dlog('BZ ERR ' + err);
+    }
+    FCOUNT++;
+    if (DEBUG_LOG && (FCOUNT <= 5 || (FCOUNT % 25) === 0)) {
+      dlog('BZ f' + FCOUNT + ' s=' + STROKES + ' r=' + (Date.now() - t0) + ' t=' + Date.now());
+    }
+  }
+  function startLoop() {
+    if (TIMER) clearInterval(TIMER);
+    TIMER = setInterval(frame, TICK_MS);
+    RUNNING = true;
+  }
+  function stopLoop() {
+    RUNNING = false;
+    if (TIMER) { clearInterval(TIMER); TIMER = 0; }
+  }
+
+  // ------------------------------------------------------------------ tap action
+  function onTap() {
+    if (G.mode === 0) { startGame(); return; }
+    if (G.mode === 3) {
+      G.hi = G.score > G.hi ? G.score : G.hi;
+      G.mode = 0; G.t = 0;
+      G.px = 0; G.py = -22000; G.pang = 0.22;
+      return;
+    }
+    tryFire();
+  }
+  function pressFire() {
+    if (G.mode === 1) tryFire();
+    else if (G.mode !== 2) onTap();
+  }
+
+  dlog('BZ boot');
+
+  // ============================================================================
+  export default {
+    data: {},
+    onInit() { dlog('BZ onInit'); },
+    onReady() {
+      if (CTX) return;                  // canvas context must be created only once
+      var canvas = this.$element('game');
+      dlog('BZ onReady canvas=' + !!canvas);
+      if (!canvas) return;
+      var real = canvas.getContext('2d');
+      dlog('BZ ctx=' + !!real + ' w=' + canvas.width + ' h=' + canvas.height);
+      if (!real) return;
+      REAL = real;
+      // 高分辨率：canvas buffer 320×320，绘制坐标仍是 160 空间，统一放大 2×。
+      // CSS 侧 buffer 320 → 显示 466（scale 1.456），视觉尺寸不变、线框更细腻。
+      real.scale(2, 2);
+      CTX = makeCtx(real);
+      // custom component only receives crown events while it owns crown focus
+      var root = this.$element('root');
+      if (root && root.requestFocus) {
+        try { root.requestFocus(true); } catch (err) { dlog('BZ focusErr'); }
+      }
+      startSensors();
+      startLoop();
+      // 屏幕常亮：游戏期间不熄屏（真机需 manifest 声明 brightness feature）
+      try {
+        brightness.setKeepScreenOn({
+          keepScreenOn: true,
+          fail: function (data, code) { dlog('BZ keepOn fail=' + code); }
+        });
+      } catch (err) { dlog('BZ keepOn err ' + err); }
+      // 关闭侧滑返回：屏蔽手势返回。manifest 里页面另配 followHand:disable 双保险。
+      try { this.$page.setStopGestureQuit(1); } catch (err) { dlog('BZ stopGesture err ' + err); }
+    },
+    onShow() {
+      var root = this.$element('root');
+      if (root && root.requestFocus) {
+        try { root.requestFocus(true); } catch (err) {}
+      }
+      if (CTX && !RUNNING) startLoop();
+      startSensors();
+    },
+    onHide() { dlog('BZ hide'); stopLoop(); stopSensors(); },
+    onDestroy() {
+      dlog('BZ destroy');
+      stopLoop(); stopSensors();
+      try { brightness.setKeepScreenOn({ keepScreenOn: false }); } catch (err) {}
+      CTX = null; REAL = null;
+    },
+
+    // --- single-touch: tap = fire, drag dx = turn, drag dy = drive ---
+    onTouchStart(e) {
+      if (!e || !e.touches || !e.touches.length) return;
+      var t = e.touches[0];
+      TSX = t.clientX; TSY = t.clientY;
+      TDOWN = true; TMOVED = false; TT0 = Date.now();
+    },
+    onTouchMove(e) {
+      if (!TDOWN || !e || !e.touches || !e.touches.length) return;
+      var t = e.touches[0];
+      var dx = t.clientX - TSX, dy = t.clientY - TSY;
+      if (!TMOVED && (dx > 12 || dx < -12 || dy > 12 || dy < -12)) TMOVED = true;
+      if (TMOVED) {
+        G.inTurn = clamp(dx / 95, -1, 1);
+        G.inDrive = clamp(-dy / 95, -1, 1);
+      }
+    },
+    onTouchEnd(e) {
+      if (!TDOWN) return;
+      TDOWN = false;
+      G.inTurn = 0; G.inDrive = 0;
+      var dur = Date.now() - TT0;
+      dlog('BZ tap moved=' + TMOVED + ' dur=' + dur + ' mode=' + G.mode);
+      if (!TMOVED && dur < 450) onTap();
+    },
+
+    // --- crown: rotate = push forward/back (增量推动：转多少走多少，停转即停) ---
+    //     顺时针(d>0)前进、逆时针后退。转向交给传感器（加速度计/陀螺仪）。
+    onRotate(ev) {
+      if (!ev) return;
+      var d = ev.delta || 0;
+      if (!d) return;
+      if (G.mode === 0 || G.mode === 3) { pressFire(); return; }
+      if (G.mode === 1) {
+        G.crownPush += d * CROWN_PUSH;
+        // 单帧上限，防止表冠事件堆积导致瞬移
+        if (G.crownPush > FWD_SPD * DT * 3) G.crownPush = FWD_SPD * DT * 3;
+        else if (G.crownPush < -REV_SPD * DT * 3) G.crownPush = -REV_SPD * DT * 3;
+      }
+    },
+
+    // --- hardware keys: press = fire / start ---
+    onKey(ev) {
+      if (!ev) return;
+      if (ev.keyAction === 0) pressFire();
+    }
+  };
+</script>
+
+<template>
+  <div
+    class="page"
+    id="root"
+    ontouchstart="onTouchStart"
+    ontouchmove="onTouchMove"
+    ontouchend="onTouchEnd"
+    ontouchcancel="onTouchEnd"
+    @rotation="onRotate">
+    <canvas id="game" class="game"></canvas>
+  </div>
+</template>
+
+<style>
+  .page {
+    width: 466px;
+    height: 466px;
+    position: relative;
+    background-color: #000000;
+  }
+  .game {
+    position: absolute;
+    left: 0px;
+    top: 0px;
+    width: 320px;
+    height: 320px;
+    background-color: #000000;
+    transform: scale(1.45625);
+    transform-origin: 0px 0px;
+  }
+</style>

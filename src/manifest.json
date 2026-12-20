@@ -1,0 +1,38 @@
+{
+  "package": "com.Kyrin.battlezone",
+  "name": "battlezone",
+  "versionName": "1.0.4",
+  "versionCode": 6,
+  "icon": "/assets/images/logo.png",
+  "features": [
+    {
+      "name": "blueos.app.appmanager.router"
+    },
+    {
+      "name": "blueos.hardware.sensor.sensor"
+    },
+    {
+      "name": "blueos.hardware.display.brightness"
+    }
+  ],
+  "deviceTypeList": [
+    "watch",
+    "watch-square",
+    "phone"
+  ],
+  "config": {
+    "designWidth": 466
+  },
+  "router": {
+    "entry": "pages/Game",
+    "pages": {
+      "pages/Game": {
+        "component": "index",
+        "followHand": "disable"
+      }
+    }
+  },
+  "display": {
+    "backgroundColor": "#000000"
+  }
+}
